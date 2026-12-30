@@ -1,6 +1,8 @@
 # Riley GPU — Performance Analysis & Optimisation Roadmap
 
-**Current Status**: **Tier 2 complete** (`f32` Tier 2 results recorded in `out/perf_opt_t2_f32/`; `zig fmt --check .`, `zig build test-verif-basic` and `zig build test-full -Doptimize=ReleaseSafe` passing in both `f32` and `f64`). **Next up: Tier 3.**
+**Current Status**: **Tier 2 complete** (`f32` Tier 2 results recorded in `out/perf_opt_t2_f32/`; `zig fmt --check .`, `zig build test-verif-basic` and `zig build test-full -Doptimize=ReleaseSafe` passing in both `f32` and `f64`). **Next up: Tier 3 (one-by-one A/B with Wilcoxon signed-rank tests).**
+
+**Tier 3 Protocol**: Focus exclusively on maximizing `bench1_fullraster` and `bench2_geom` performance while maintaining correctness (`zig build test-verif-basic`). Do **not** run `f32` accuracy quantification against `f64` gold for now (user will evaluate accuracy separately later). Implement Tier 3 optimisations one at a time, A/B test each against the current baseline using a Wilcoxon signed-rank test across the 15 benchmark runs, and report results for a keep/revert decision before moving to the next item.
 
 **Current Focus**: `bench1_fullraster` (raster engine throughput) and `bench2_geom` (geometry + dense-mesh raster throughput) on **AMD Ryzen 7 8845HS** + **Radeon 780M** (`gfx1103`, RDNA3 APU, 12 CUs, 2 SIMDs/CU, wave32, 2700 MHz max clock, 32 KB L1 / 2 MB L2, shared system memory).
 
@@ -329,16 +331,16 @@ Note: `Excl Init H2D` subtracts one-time `GPU Setup H2D` (CSV column `E2E Excl I
 
 ## 5. Tier 3 — Advanced & Algorithmic GPU Optimisations
 
-- [ ] **LDS (Shared Memory) cooperative staging of tile elements (BIGGEST `bench2_geom` RASTER WIN)**
-  - In `raster_tiles_kernel`, cooperatively load batches of 32 elements' hot AABBs + projected node coordinates into `__shared__` (LDS) once per tile batch, `__syncthreads()`, and have all threads in the tile test against LDS instead of 256× redundant scattered global gathers.
+- [x] **LDS (Shared Memory) cooperative staging of tile elements — TESTED & REVERTED** (`out/perf_opt_t3_1_lds_f32` vs `out/perf_opt_t2_f32`, 15 runs, Wilcoxon signed-rank)
+  - Staged batches of 32 elements (`elem_idx`, `ElemRasterBounds<T>`, and `s_nx`/`s_ny`/`s_nz`) into `__shared__` in `raster_tiles_fast_kernel`.
+  - **Massive regression on `bench1_fullraster`**: E2E gmean **0.893×** (`+5.2%` to `+19.8%`, 15/15 sig slower, `p <= 1.2e-4`), Raster gmean **0.848×** (`+6.9%` to `+31.3%`, 15/15 sig slower) due to `__shared__` occupancy/barrier overhead and `ds_read` latency on small-element (`direct_mode`) scenes already hot in L1/scalar cache.
+  - **Slight benefit for larger element counts (`bench2_geom`, 100k elems)**: E2E gmean **1.056×** (3/5 sig faster: `tri3` `-4.9%`, `quad4` `-1.8%`, `quad9` `-8.8%`; 0 slower), Raster gmean **1.047×** (`tri3` `-12.9%`, `quad4` `-3.6%`, `quad9` `-2.2%`).
+  - Reverted to keep `raster_tiles_fast_kernel` simple and regression-free on `bench1_fullraster`.
 - [ ] **SoA layout for `coords_proj_xyz` and hot `ElemBounds` (matched to wave32 access patterns)**
   - A/B test separate `d_proj_x`, `d_proj_y`, `d_proj_z` and SoA hot AABB arrays for coalesced 128-byte cacheline fetches in `calc_elem_bounds_kernel` and `raster_tiles_kernel`.
 - [ ] **Early-Z / per-element `max_inv_z` depth culling before Newton solves**
   - Store `max_inv_z` in the hot raster bounds struct; skip `solve_elem_hit` whenever `has_hit && elem_max_inv_z + depth_tol < best_inv_z`.
-- [ ] **Evaluate `f32` and mixed-precision (`f32` bounds/textures/shading + `f64` Newton) on `gfx1103`**
-  - Because RDNA3 FP32 is **32× faster** than FP64:
-    - Benchmark `-Dprecision=f32` on `bench1_fullraster` and `bench2_geom` and measure exact pixel error vs `f64` gold against the `1e-4 px` DIC UQ contract.
-    - Prototype hybrid precision (`f32` AABB/hull rejection + `f32` texture sampling/shading, `f64` Newton + depth) and A/B test runtime vs numerical error.
+- [ ] **Evaluate mixed-precision (`f32` bounds/textures/shading + `f64` Newton) on `gfx1103`** *(deferred: `f32` accuracy quantification skipped for now; user will evaluate accuracy later)*
 - [ ] **Hardware-accelerated `hipTextureObject_t` for texture sampling**
   - A/B test 2D block-linear `hipTextureObject_t` (using GPU texture L1 cache) for `tex8_grey` bicubic/Lanczos gathers against linear buffer loads, verifying exact numerical parity.
 
