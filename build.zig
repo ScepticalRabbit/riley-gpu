@@ -54,12 +54,19 @@ pub fn build(b: *std.Build) void {
         "AMD GPU offload architecture",
     ) orelse "gfx1103";
 
+    const full_gold_dir = b.option(
+        []const u8,
+        "full-gold-dir",
+        "Path to CPU Riley full gold directory (default: ../riley-raster/gold)",
+    ) orelse "../riley-raster/gold";
+
     const opts = b.addOptions();
     opts.addOption(buildoptions.Options, "values", .{
         .precision = precision_opt,
         .newton_solver = newton_solver_opt,
         .tol_tuning = tol_tuning_opt,
     });
+    opts.addOption([]const u8, "full_gold_dir", full_gold_dir);
     const build_options_mod = opts.createModule();
 
     const luca_dep = b.dependency("luca", .{
@@ -166,6 +173,11 @@ pub fn build(b: *std.Build) void {
             .step_name = "test-verif-basic",
             .description = "Run both verification and basic GPU test suites",
             .source_path = "src/test_verif_basic.zig",
+        },
+        .{
+            .step_name = "test-full",
+            .description = "Run the full GPU parity suite against CPU Riley full gold",
+            .source_path = "src/test_full.zig",
         },
     };
 

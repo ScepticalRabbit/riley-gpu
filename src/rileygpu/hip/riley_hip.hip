@@ -118,6 +118,37 @@ struct HostBuffer {
 };
 
 template <typename T>
+struct PipeDeviceAlloc {
+    riley_gpu::ShaderPipeDevice<T> *d_pipe = nullptr;
+    riley_gpu::PipeStageDevice<T> *d_stages = nullptr;
+    riley_gpu::ShaderSourceDevice<T> *d_sources = nullptr;
+    riley_gpu::LutDevice<T> *d_luts = nullptr;
+    T *d_constants = nullptr;
+    riley_gpu::ResolverOpDevice<T> *d_expr_ops = nullptr;
+    T *d_expr_consts = nullptr;
+    T **src_bufs = nullptr;
+    size_t src_bufs_num = 0;
+
+    void release() {
+        if (src_bufs) {
+            for (size_t ii = 0; ii < src_bufs_num; ++ii) {
+                if (src_bufs[ii]) (void)hipFree(src_bufs[ii]);
+            }
+            std::free(src_bufs);
+            src_bufs = nullptr;
+            src_bufs_num = 0;
+        }
+        if (d_pipe) (void)hipFree(d_pipe);
+        if (d_stages) (void)hipFree(d_stages);
+        if (d_sources) (void)hipFree(d_sources);
+        if (d_luts) (void)hipFree(d_luts);
+        if (d_constants) (void)hipFree(d_constants);
+        if (d_expr_ops) (void)hipFree(d_expr_ops);
+        if (d_expr_consts) (void)hipFree(d_expr_consts);
+    }
+};
+
+template <typename T>
 struct MeshDeviceAlloc {
     T *d_coords_ref = nullptr;
     T *d_disp = nullptr;
@@ -129,8 +160,10 @@ struct MeshDeviceAlloc {
     T *d_normals = nullptr;
     T *d_tex_data = nullptr;
     riley_gpu::ElemBoundsDevice<T> *d_bounds = nullptr;
+    PipeDeviceAlloc<T> pipe_alloc;
 
     void release() {
+        pipe_alloc.release();
         if (d_coords_ref) (void)hipFree(d_coords_ref);
         if (d_disp) (void)hipFree(d_disp);
         if (d_coords_def) (void)hipFree(d_coords_def);
@@ -143,6 +176,203 @@ struct MeshDeviceAlloc {
         if (d_bounds) (void)hipFree(d_bounds);
     }
 };
+
+template <typename T, typename CPipeT>
+int upload_shader_pipe(
+    const CPipeT *h_pipe,
+    const uint32_t nodes_num,
+    const uint32_t elems_num,
+    const uint32_t nodes_per_elem,
+    PipeDeviceAlloc<T> &pa
+) {
+    if (h_pipe == nullptr) {
+        return RILEY_HIP_OK;
+    }
+
+    const size_t max_bufs = static_cast<size_t>(h_pipe->sources_num) * 3 + h_pipe->luts_num + 1;
+    pa.src_bufs = static_cast<T **>(std::calloc(max_bufs, sizeof(T *)));
+    if (pa.src_bufs == nullptr) {
+        return RILEY_HIP_ERR_OOM;
+    }
+    auto track_buf = [&](T *ptr) {
+        pa.src_bufs[pa.src_bufs_num++] = ptr;
+    };
+
+    riley_gpu::ShaderPipeDevice<T> dev_pipe;
+    std::memset(&dev_pipe, 0, sizeof(dev_pipe));
+    dev_pipe.stages_num = h_pipe->stages_num;
+    dev_pipe.sources_num = h_pipe->sources_num;
+    dev_pipe.luts_num = h_pipe->luts_num;
+    dev_pipe.constants_num = h_pipe->constants_num;
+    dev_pipe.resolver_kind = h_pipe->resolver_kind;
+    dev_pipe.res_regs_num = h_pipe->res_regs_num;
+    dev_pipe.res_aux_reg_kind = h_pipe->res_aux_reg_kind;
+    dev_pipe.res_aux_reg_idx = h_pipe->res_aux_reg_idx;
+    dev_pipe.res_lut_idx = h_pipe->res_lut_idx;
+    dev_pipe.expr_ops_num = h_pipe->expr_ops_num;
+    dev_pipe.expr_consts_num = h_pipe->expr_consts_num;
+    for (int ii = 0; ii < RILEY_HIP_PIPE_MAX_REGS; ++ii) {
+        dev_pipe.res_reg_kinds[ii] = h_pipe->res_reg_kinds[ii];
+        dev_pipe.res_reg_idxs[ii] = h_pipe->res_reg_idxs[ii];
+        dev_pipe.res_weights[ii] = h_pipe->res_weights[ii];
+    }
+    dev_pipe.res_p0 = h_pipe->res_p0;
+    dev_pipe.res_p1 = h_pipe->res_p1;
+
+    if (h_pipe->stages_num > 0) {
+        HostBuffer<riley_gpu::PipeStageDevice<T>> h_st(h_pipe->stages_num);
+        if (!h_st.valid()) return RILEY_HIP_ERR_OOM;
+        for (uint32_t ii = 0; ii < h_pipe->stages_num; ++ii) {
+            const auto &s = h_pipe->stages[ii];
+            h_st[ii] = {
+                s.stage_kind, s.src_reg_kind, s.src_reg_idx,
+                s.src2_reg_kind, s.src2_reg_idx, s.alpha_reg_kind, s.alpha_reg_idx,
+                s.dst_reg_kind, s.dst_reg_idx, s.source_idx, s.lut_idx, s.flags,
+                s.p0, s.p1, s.p2, s.p3
+            };
+        }
+        const size_t bytes = h_pipe->stages_num * sizeof(riley_gpu::PipeStageDevice<T>);
+        if (hipMalloc(&pa.d_stages, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_stages, h_st.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return RILEY_HIP_ERR_RUNTIME;
+        }
+        dev_pipe.stages = pa.d_stages;
+    }
+
+    if (h_pipe->sources_num > 0) {
+        HostBuffer<riley_gpu::ShaderSourceDevice<T>> h_src(h_pipe->sources_num);
+        if (!h_src.valid()) return RILEY_HIP_ERR_OOM;
+        for (uint32_t ii = 0; ii < h_pipe->sources_num; ++ii) {
+            const auto &s = h_pipe->sources[ii];
+            riley_gpu::ShaderSourceDevice<T> d;
+            std::memset(&d, 0, sizeof(d));
+            d.shader_kind = s.shader_kind;
+            d.coord_mode = s.coord_mode;
+            d.shader_channels = (s.shader_channels > 0) ? s.shader_channels : 1u;
+            d.uv_mode = s.uv_mode;
+            d.tex_rows = s.tex_rows;
+            d.tex_cols = s.tex_cols;
+            d.tex_chans = s.tex_chans;
+            d.tex_samp = s.tex_samp;
+            d.shader_const_val = s.shader_const_val;
+            for (int kk = 0; kk < 3; ++kk) d.shader_linear_coeffs[kk] = s.shader_linear_coeffs[kk];
+            for (int kk = 0; kk < 18; ++kk) d.shader_extra_params[kk] = s.shader_extra_params[kk];
+            d.shader_coord_scale[0] = s.shader_coord_scale[0];
+            d.shader_coord_scale[1] = s.shader_coord_scale[1];
+            d.shader_coord_offset[0] = s.shader_coord_offset[0];
+            d.shader_coord_offset[1] = s.shader_coord_offset[1];
+            d.shader_scale_mul = s.shader_scale_mul;
+            d.shader_scale_add = s.shader_scale_add;
+            d.shader_output_gain = s.shader_output_gain;
+            d.shader_output_offset = s.shader_output_offset;
+
+            if (s.shader_field != nullptr) {
+                const size_t count = (s.shader_kind == RILEY_HIP_SHADER_ELEM)
+                    ? (static_cast<size_t>(elems_num) * d.shader_channels)
+                    : (static_cast<size_t>(nodes_num) * d.shader_channels);
+                T *d_ptr = nullptr;
+                if (hipMalloc(&d_ptr, count * sizeof(T)) != hipSuccess) return RILEY_HIP_ERR_OOM;
+                track_buf(d_ptr);
+                if (hipMemcpy(d_ptr, s.shader_field, count * sizeof(T), hipMemcpyHostToDevice) !=
+                    hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+                d.shader_field = d_ptr;
+            }
+            if (s.uv_coords != nullptr) {
+                const size_t uv_elems = (s.uv_mode == RILEY_HIP_UV_PER_ELEM_NODE)
+                    ? (static_cast<size_t>(elems_num) * nodes_per_elem)
+                    : static_cast<size_t>(nodes_num);
+                T *d_ptr = nullptr;
+                if (hipMalloc(&d_ptr, uv_elems * 2 * sizeof(T)) != hipSuccess) {
+                    return RILEY_HIP_ERR_OOM;
+                }
+                track_buf(d_ptr);
+                if (hipMemcpy(d_ptr, s.uv_coords, uv_elems * 2 * sizeof(T), hipMemcpyHostToDevice) !=
+                    hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+                d.uv_coords = d_ptr;
+            }
+            if (s.tex_data != nullptr && s.tex_rows > 0 && s.tex_cols > 0 && s.tex_chans > 0) {
+                const size_t tex_count =
+                    static_cast<size_t>(s.tex_chans) * s.tex_rows * s.tex_cols;
+                T *d_ptr = nullptr;
+                if (hipMalloc(&d_ptr, tex_count * sizeof(T)) != hipSuccess) {
+                    return RILEY_HIP_ERR_OOM;
+                }
+                track_buf(d_ptr);
+                if (hipMemcpy(d_ptr, s.tex_data, tex_count * sizeof(T), hipMemcpyHostToDevice) !=
+                    hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+                d.tex_data = d_ptr;
+            }
+            h_src[ii] = d;
+        }
+        const size_t bytes = h_pipe->sources_num * sizeof(riley_gpu::ShaderSourceDevice<T>);
+        if (hipMalloc(&pa.d_sources, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_sources, h_src.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return RILEY_HIP_ERR_RUNTIME;
+        }
+        dev_pipe.sources = pa.d_sources;
+    }
+
+    if (h_pipe->luts_num > 0) {
+        HostBuffer<riley_gpu::LutDevice<T>> h_luts(h_pipe->luts_num);
+        if (!h_luts.valid()) return RILEY_HIP_ERR_OOM;
+        for (uint32_t ii = 0; ii < h_pipe->luts_num; ++ii) {
+            const auto &l = h_pipe->luts[ii];
+            T *d_vals = nullptr;
+            if (l.len > 0 && l.values != nullptr) {
+                if (hipMalloc(&d_vals, l.len * sizeof(T)) != hipSuccess) return RILEY_HIP_ERR_OOM;
+                track_buf(d_vals);
+                if (hipMemcpy(d_vals, l.values, l.len * sizeof(T), hipMemcpyHostToDevice) !=
+                    hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+            }
+            h_luts[ii] = { l.first, l.step, l.len, d_vals };
+        }
+        const size_t bytes = h_pipe->luts_num * sizeof(riley_gpu::LutDevice<T>);
+        if (hipMalloc(&pa.d_luts, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_luts, h_luts.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return RILEY_HIP_ERR_RUNTIME;
+        }
+        dev_pipe.luts = pa.d_luts;
+    }
+
+    if (h_pipe->constants_num > 0 && h_pipe->constants != nullptr) {
+        const size_t bytes = h_pipe->constants_num * sizeof(T);
+        if (hipMalloc(&pa.d_constants, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_constants, h_pipe->constants, bytes, hipMemcpyHostToDevice) !=
+            hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+        dev_pipe.constants = pa.d_constants;
+    }
+
+    if (h_pipe->expr_ops_num > 0 && h_pipe->expr_ops != nullptr) {
+        HostBuffer<riley_gpu::ResolverOpDevice<T>> h_ops(h_pipe->expr_ops_num);
+        if (!h_ops.valid()) return RILEY_HIP_ERR_OOM;
+        for (uint32_t ii = 0; ii < h_pipe->expr_ops_num; ++ii) {
+            const auto &op = h_pipe->expr_ops[ii];
+            h_ops[ii] = { op.op_kind, op.reg_kind, op.reg_idx, op.p0, op.p1 };
+        }
+        const size_t bytes = h_pipe->expr_ops_num * sizeof(riley_gpu::ResolverOpDevice<T>);
+        if (hipMalloc(&pa.d_expr_ops, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_expr_ops, h_ops.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return RILEY_HIP_ERR_RUNTIME;
+        }
+        dev_pipe.expr_ops = pa.d_expr_ops;
+    }
+
+    if (h_pipe->expr_consts_num > 0 && h_pipe->expr_consts != nullptr) {
+        const size_t bytes = h_pipe->expr_consts_num * sizeof(T);
+        if (hipMalloc(&pa.d_expr_consts, bytes) != hipSuccess) return RILEY_HIP_ERR_OOM;
+        if (hipMemcpy(pa.d_expr_consts, h_pipe->expr_consts, bytes, hipMemcpyHostToDevice) !=
+            hipSuccess) return RILEY_HIP_ERR_RUNTIME;
+        dev_pipe.expr_consts = pa.d_expr_consts;
+    }
+
+    if (hipMalloc(&pa.d_pipe, sizeof(riley_gpu::ShaderPipeDevice<T>)) != hipSuccess) {
+        return RILEY_HIP_ERR_OOM;
+    }
+    if (hipMemcpy(pa.d_pipe, &dev_pipe, sizeof(dev_pipe), hipMemcpyHostToDevice) != hipSuccess) {
+        return RILEY_HIP_ERR_RUNTIME;
+    }
+    return RILEY_HIP_OK;
+}
 
 template <typename T, typename CCamT, typename CMeshT>
 int run_raster_frame(
@@ -169,6 +399,9 @@ int run_raster_frame(
     cam.out_channels = (camera_in->out_channels > 0 && camera_in->out_channels <= 8)
         ? camera_in->out_channels
         : 1u;
+    cam.psf_halo_px = (camera_in->psf_mode != RILEY_HIP_PSF_NONE)
+        ? camera_in->psf_halo_px
+        : 0u;
     cam.focal_px_x = camera_in->focal_px_x;
     cam.focal_px_y = camera_in->focal_px_y;
     cam.image_dist = camera_in->image_dist;
@@ -204,8 +437,10 @@ int run_raster_frame(
         cam.distort.poly_coeffs[ii] = camera_in->distort_poly_coeffs[ii];
     }
 
-    const uint32_t tiles_x = (cam.pixels_num_x + cam.tile_size - 1) / cam.tile_size;
-    const uint32_t tiles_y = (cam.pixels_num_y + cam.tile_size - 1) / cam.tile_size;
+    const uint32_t pad_w_px = cam.pixels_num_x + 2 * cam.psf_halo_px;
+    const uint32_t pad_h_px = cam.pixels_num_y + 2 * cam.psf_halo_px;
+    const uint32_t tiles_x = (pad_w_px + cam.tile_size - 1) / cam.tile_size;
+    const uint32_t tiles_y = (pad_h_px + cam.tile_size - 1) / cam.tile_size;
     const uint32_t total_tiles = tiles_x * tiles_y;
 
     HostBuffer<MeshDeviceAlloc<T>> allocs(meshes_num);
@@ -222,6 +457,11 @@ int run_raster_frame(
     uint32_t *d_tile_cursors = nullptr;
     riley_gpu::TileElemRef *d_tile_refs = nullptr;
     T *d_image = nullptr;
+    T *d_subpx_buf = nullptr;
+    T *d_subpx_tmp = nullptr;
+    T *d_psf_wx = nullptr;
+    T *d_psf_wy = nullptr;
+    T *d_psf_w2d = nullptr;
 
     auto cleanup = [&]() {
         for (size_t mm = 0; mm < meshes_num; ++mm) {
@@ -234,6 +474,11 @@ int run_raster_frame(
         if (d_tile_cursors) (void)hipFree(d_tile_cursors);
         if (d_tile_refs) (void)hipFree(d_tile_refs);
         if (d_image) (void)hipFree(d_image);
+        if (d_subpx_buf) (void)hipFree(d_subpx_buf);
+        if (d_subpx_tmp) (void)hipFree(d_subpx_tmp);
+        if (d_psf_wx) (void)hipFree(d_psf_wx);
+        if (d_psf_wy) (void)hipFree(d_psf_wy);
+        if (d_psf_w2d) (void)hipFree(d_psf_w2d);
     };
 
     const size_t img_count =
@@ -313,7 +558,10 @@ int run_raster_frame(
         }
 
         if (src.uv_coords != nullptr) {
-            const size_t uv_bytes = static_cast<size_t>(src.nodes_num) * 2 * sizeof(T);
+            const size_t uv_elems = (src.uv_mode == RILEY_HIP_UV_PER_ELEM_NODE)
+                ? (static_cast<size_t>(src.elems_num) * src.nodes_per_elem)
+                : static_cast<size_t>(src.nodes_num);
+            const size_t uv_bytes = uv_elems * 2 * sizeof(T);
             if (hipMalloc(&dst.d_uv_coords, uv_bytes) != hipSuccess) {
                 cleanup();
                 return RILEY_HIP_ERR_OOM;
@@ -352,6 +600,20 @@ int run_raster_frame(
             if (hipMemcpy(dst.d_tex_data, src.tex_data, tex_bytes, hipMemcpyHostToDevice) != hipSuccess) {
                 cleanup();
                 return RILEY_HIP_ERR_RUNTIME;
+            }
+        }
+
+        if (src.shader_pipe != nullptr) {
+            const int pipe_status = upload_shader_pipe<T>(
+                src.shader_pipe,
+                src.nodes_num,
+                src.elems_num,
+                src.nodes_per_elem,
+                dst.pipe_alloc
+            );
+            if (pipe_status != RILEY_HIP_OK) {
+                cleanup();
+                return pipe_status;
             }
         }
 
@@ -423,6 +685,7 @@ int run_raster_frame(
         view.coord_mode = src.coord_mode;
         view.shader_channels = (src.shader_channels > 0) ? src.shader_channels : 1u;
         view.normal_mode = src.normal_mode;
+        view.uv_mode = src.uv_mode;
         view.tex_rows = src.tex_rows;
         view.tex_cols = src.tex_cols;
         view.tex_chans = src.tex_chans;
@@ -439,7 +702,7 @@ int run_raster_frame(
         view.shader_linear_coeffs[0] = src.shader_linear_coeffs[0];
         view.shader_linear_coeffs[1] = src.shader_linear_coeffs[1];
         view.shader_linear_coeffs[2] = src.shader_linear_coeffs[2];
-        for (int ii = 0; ii < 6; ++ii) {
+        for (int ii = 0; ii < 18; ++ii) {
             view.shader_extra_params[ii] = src.shader_extra_params[ii];
         }
         view.shader_coord_scale[0] = src.shader_coord_scale[0];
@@ -450,6 +713,7 @@ int run_raster_frame(
         view.shader_scale_add = src.shader_scale_add;
         view.shader_output_gain = src.shader_output_gain;
         view.shader_output_offset = src.shader_output_offset;
+        view.shader_pipe = dst.pipe_alloc.d_pipe;
 
         h_views[mm] = view;
         h_bounds_ptrs[mm] = dst.d_bounds;
@@ -535,8 +799,8 @@ int run_raster_frame(
         }
     }
 
-    // Launch tile-local rasterisation kernel.
-    {
+    // Launch tile-local rasterisation kernel (+ optional PSF convolution).
+    if (camera_in->psf_mode == RILEY_HIP_PSF_NONE) {
         const dim3 block(cam.tile_size, cam.tile_size);
         const dim3 grid(tiles_x, tiles_y);
         hipLaunchKernelGGL(
@@ -553,6 +817,135 @@ int run_raster_frame(
             d_tile_refs,
             d_image
         );
+    } else {
+        const uint32_t sub_samp = cam.sub_sample;
+        const uint32_t subpx_w = pad_w_px * sub_samp;
+        const uint32_t subpx_h = pad_h_px * sub_samp;
+        const uint32_t core_w_subpx = cam.pixels_num_x * sub_samp;
+        const uint32_t halo_subpx = cam.psf_halo_px * sub_samp;
+        const size_t subpx_count =
+            static_cast<size_t>(cam.out_channels) *
+            static_cast<size_t>(subpx_w) *
+            static_cast<size_t>(subpx_h);
+        if (hipMalloc(&d_subpx_buf, subpx_count * sizeof(T)) != hipSuccess) {
+            cleanup();
+            return RILEY_HIP_ERR_OOM;
+        }
+
+        const dim3 block(cam.tile_size, cam.tile_size);
+        const dim3 grid(tiles_x, tiles_y);
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(riley_gpu::raster_subpx_tiles_kernel<T>),
+            grid,
+            block,
+            0,
+            0,
+            cam,
+            tiles_x,
+            pad_w_px,
+            pad_h_px,
+            d_views,
+            d_bounds_ptrs,
+            d_tile_offsets,
+            d_tile_refs,
+            d_subpx_buf
+        );
+
+        const dim3 pblock(16, 16);
+        const dim3 pgrid((cam.pixels_num_x + 15) / 16, (cam.pixels_num_y + 15) / 16);
+
+        if (camera_in->psf_mode == RILEY_HIP_PSF_SEPARABLE) {
+            const size_t tmp_count =
+                static_cast<size_t>(cam.out_channels) *
+                static_cast<size_t>(core_w_subpx) *
+                static_cast<size_t>(subpx_h);
+            const size_t wx_bytes = camera_in->psf_weights_x_len * sizeof(T);
+            const size_t wy_bytes = camera_in->psf_weights_y_len * sizeof(T);
+            if (hipMalloc(&d_subpx_tmp, tmp_count * sizeof(T)) != hipSuccess ||
+                hipMalloc(&d_psf_wx, wx_bytes) != hipSuccess ||
+                hipMalloc(&d_psf_wy, wy_bytes) != hipSuccess)
+            {
+                cleanup();
+                return RILEY_HIP_ERR_OOM;
+            }
+            if (hipMemcpy(d_psf_wx, camera_in->psf_weights_x, wx_bytes, hipMemcpyHostToDevice) !=
+                    hipSuccess ||
+                hipMemcpy(d_psf_wy, camera_in->psf_weights_y, wy_bytes, hipMemcpyHostToDevice) !=
+                    hipSuccess)
+            {
+                cleanup();
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+
+            const dim3 xgrid((core_w_subpx + 15) / 16, (subpx_h + 15) / 16);
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(riley_gpu::psf_convolve_x_kernel<T>),
+                xgrid,
+                pblock,
+                0,
+                0,
+                d_subpx_buf,
+                d_psf_wx,
+                cam.out_channels,
+                subpx_w,
+                subpx_h,
+                core_w_subpx,
+                halo_subpx,
+                camera_in->psf_radius_x_subpx,
+                cam.background_value,
+                d_subpx_tmp
+            );
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(riley_gpu::psf_convolve_y_downsample_kernel<T>),
+                pgrid,
+                pblock,
+                0,
+                0,
+                d_subpx_tmp,
+                d_psf_wy,
+                cam.out_channels,
+                cam.pixels_num_x,
+                cam.pixels_num_y,
+                sub_samp,
+                subpx_h,
+                halo_subpx,
+                camera_in->psf_radius_y_subpx,
+                cam.background_value,
+                d_image
+            );
+        } else {
+            const size_t w2d_bytes = camera_in->psf_weights_2d_len * sizeof(T);
+            if (hipMalloc(&d_psf_w2d, w2d_bytes) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_OOM;
+            }
+            if (hipMemcpy(d_psf_w2d, camera_in->psf_weights_2d, w2d_bytes, hipMemcpyHostToDevice) !=
+                hipSuccess)
+            {
+                cleanup();
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(riley_gpu::psf_convolve_2d_downsample_kernel<T>),
+                pgrid,
+                pblock,
+                0,
+                0,
+                d_subpx_buf,
+                d_psf_w2d,
+                cam.out_channels,
+                cam.pixels_num_x,
+                cam.pixels_num_y,
+                sub_samp,
+                subpx_w,
+                subpx_h,
+                halo_subpx,
+                camera_in->psf_radius_x_subpx,
+                camera_in->psf_radius_y_subpx,
+                cam.background_value,
+                d_image
+            );
+        }
     }
 
     hipError_t err = hipGetLastError();

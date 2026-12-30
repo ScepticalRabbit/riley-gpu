@@ -386,11 +386,7 @@ __device__ __forceinline__ bool solve_high_ord_multiroot(
     T best_inv_z = static_cast<T>(0.0);
     T cand_weights[N];
 
-    for (int ss = 0; ss < NUM_SEEDS; ++ss) {
-        T xi_seed = static_cast<T>(0.0);
-        T eta_seed = static_cast<T>(0.0);
-        get_multiroot_seed<T, N>(ss, xi_seed, eta_seed);
-
+    auto try_seed = [&](const T xi_seed, const T eta_seed) {
         T cand_inv_z = static_cast<T>(0.0);
         T cand_xi = static_cast<T>(0.0);
         T cand_eta = static_cast<T>(0.0);
@@ -410,6 +406,33 @@ __device__ __forceinline__ bool solve_high_ord_multiroot(
                 for (int nn = 0; nn < N; ++nn) {
                     weights_out[nn] = cand_weights[nn];
                 }
+            }
+        }
+    };
+
+    for (int ss = 0; ss < NUM_SEEDS; ++ss) {
+        T xi_seed = static_cast<T>(0.0);
+        T eta_seed = static_cast<T>(0.0);
+        get_multiroot_seed<T, N>(ss, xi_seed, eta_seed);
+        try_seed(xi_seed, eta_seed);
+    }
+
+    if constexpr (N == 6) {
+        for (int jj = 0; jj <= 4; ++jj) {
+            const T eta_s = static_cast<T>(jj) * static_cast<T>(0.24) + static_cast<T>(0.02);
+            for (int ii = 0; ii <= 4 - jj; ++ii) {
+                const T xi_s = static_cast<T>(ii) * static_cast<T>(0.24) + static_cast<T>(0.02);
+                if (xi_s + eta_s <= static_cast<T>(0.99)) {
+                    try_seed(xi_s, eta_s);
+                }
+            }
+        }
+    } else if constexpr (N == 4 || N == 8 || N == 9) {
+        for (int jj = 0; jj < 5; ++jj) {
+            const T eta_s = static_cast<T>(-0.9) + static_cast<T>(jj) * static_cast<T>(0.45);
+            for (int ii = 0; ii < 5; ++ii) {
+                const T xi_s = static_cast<T>(-0.9) + static_cast<T>(ii) * static_cast<T>(0.45);
+                try_seed(xi_s, eta_s);
             }
         }
     }

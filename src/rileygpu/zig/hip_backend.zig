@@ -21,6 +21,81 @@ pub const HipError = error{
     OutOfMemory,
 };
 
+pub const ShaderSourceGpuDesc = struct {
+    shader_kind: u32 = hip_c.RILEY_HIP_SHADER_CONSTANT,
+    coord_mode: u32 = hip_c.RILEY_HIP_COORD_PARA,
+    shader_channels: u32 = 1,
+    uv_mode: u32 = 0,
+    tex_rows: u32 = 0,
+    tex_cols: u32 = 0,
+    tex_chans: u32 = 0,
+    tex_samp: u32 = 0,
+    shader_field: ?[]const F = null,
+    uv_coords: ?[]const F = null,
+    tex_data: ?[]const F = null,
+    shader_const_val: F = 0.0,
+    shader_linear_coeffs: [3]F = .{ 0.0, 0.0, 0.0 },
+    shader_extra_params: [18]F = @splat(0.0),
+    shader_coord_scale: [2]F = .{ 1.0, 1.0 },
+    shader_coord_offset: [2]F = .{ 0.0, 0.0 },
+    shader_scale_mul: F = 1.0,
+    shader_scale_add: F = 0.0,
+    shader_output_gain: F = 1.0,
+    shader_output_offset: F = 0.0,
+};
+
+pub const PipeStageGpuDesc = struct {
+    stage_kind: u32 = 0,
+    src_reg_kind: u32 = 0,
+    src_reg_idx: u32 = 0,
+    src2_reg_kind: u32 = 0,
+    src2_reg_idx: u32 = 0,
+    alpha_reg_kind: u32 = 0,
+    alpha_reg_idx: u32 = 0,
+    dst_reg_kind: u32 = 0,
+    dst_reg_idx: u32 = 0,
+    source_idx: u32 = 0,
+    lut_idx: u32 = 0,
+    flags: u32 = 0,
+    p0: F = 0.0,
+    p1: F = 0.0,
+    p2: F = 0.0,
+    p3: F = 0.0,
+};
+
+pub const LutGpuDesc = struct {
+    first: F = 0.0,
+    step: F = 1.0,
+    values: []const F = &.{},
+};
+
+pub const ResolverOpGpuDesc = struct {
+    op_kind: u32 = 0,
+    reg_kind: u32 = 0,
+    reg_idx: u32 = 0,
+    p0: F = 0.0,
+    p1: F = 0.0,
+};
+
+pub const ShaderPipeGpuDesc = struct {
+    stages: []const PipeStageGpuDesc = &.{},
+    sources: []const ShaderSourceGpuDesc = &.{},
+    luts: []const LutGpuDesc = &.{},
+    constants: []const F = &.{},
+    resolver_kind: u32 = hip_c.RILEY_HIP_RESOLVER_IDENTITY,
+    res_regs_num: u32 = 0,
+    res_aux_reg_kind: u32 = 0,
+    res_aux_reg_idx: u32 = 0,
+    res_lut_idx: u32 = 0,
+    res_reg_kinds: [hip_c.RILEY_HIP_PIPE_MAX_REGS]u32 = @splat(0),
+    res_reg_idxs: [hip_c.RILEY_HIP_PIPE_MAX_REGS]u32 = @splat(0),
+    res_weights: [hip_c.RILEY_HIP_PIPE_MAX_REGS]F = @splat(0.0),
+    res_p0: F = 0.0,
+    res_p1: F = 0.0,
+    expr_ops: []const ResolverOpGpuDesc = &.{},
+    expr_consts: []const F = &.{},
+};
+
 pub const MeshGpuDesc = struct {
     mesh_type: u32,
     nodes_num: u32,
@@ -30,6 +105,7 @@ pub const MeshGpuDesc = struct {
     coord_mode: u32,
     shader_channels: u32,
     normal_mode: u32 = 0,
+    uv_mode: u32 = 0,
     tex_rows: u32 = 0,
     tex_cols: u32 = 0,
     tex_chans: u32 = 0,
@@ -43,13 +119,14 @@ pub const MeshGpuDesc = struct {
     tex_data: ?[]const F = null,
     shader_const_val: F,
     shader_linear_coeffs: [3]F,
-    shader_extra_params: [6]F = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+    shader_extra_params: [18]F = @splat(0.0),
     shader_coord_scale: [2]F,
     shader_coord_offset: [2]F,
     shader_scale_mul: F,
     shader_scale_add: F,
     shader_output_gain: F,
     shader_output_offset: F,
+    shader_pipe: ?*const ShaderPipeGpuDesc = null,
 };
 
 // --------------------------------------------------------------------------------------
@@ -107,7 +184,7 @@ pub fn rasterFrame(
         defer outer_alloc.free(c_meshes);
 
         for (meshes, 0..) |mesh_desc, mm| {
-            c_meshes[mm] = toCMesh(hip_c.RileyHipMeshF64, mesh_desc);
+            c_meshes[mm] = try toCMesh(f64, hip_c.RileyHipMeshF64, outer_alloc, mesh_desc);
         }
         const status = hip_c.riley_hip_raster_frame_f64(
             &c_cam,
@@ -124,7 +201,7 @@ pub fn rasterFrame(
         defer outer_alloc.free(c_meshes);
 
         for (meshes, 0..) |mesh_desc, mm| {
-            c_meshes[mm] = toCMesh(hip_c.RileyHipMeshF32, mesh_desc);
+            c_meshes[mm] = try toCMesh(f32, hip_c.RileyHipMeshF32, outer_alloc, mesh_desc);
         }
         const status = hip_c.riley_hip_raster_frame_f32(
             &c_cam,
@@ -164,6 +241,29 @@ fn toCCamera(
     out.tile_size = tile_size;
     out.solver_mode = solver_mode;
     out.out_channels = @intCast(camera.render_format.channels());
+    out.psf_mode = switch (camera.prep_psf.mode) {
+        .identity_fast => hip_c.RILEY_HIP_PSF_NONE,
+        .separable => hip_c.RILEY_HIP_PSF_SEPARABLE,
+        .nonseparable => hip_c.RILEY_HIP_PSF_NONSEPARABLE,
+    };
+    out.psf_halo_px = @intCast(camera.prep_psf.halo_px);
+    out.psf_radius_x_subpx = @intCast(camera.prep_psf.radius_x_subpx);
+    out.psf_radius_y_subpx = @intCast(camera.prep_psf.radius_y_subpx);
+    out.psf_weights_x_len = @intCast(camera.prep_psf.weights_x.len);
+    out.psf_weights_y_len = @intCast(camera.prep_psf.weights_y.len);
+    out.psf_weights_2d_len = @intCast(camera.prep_psf.weights_2d.len);
+    out.psf_weights_x = if (camera.prep_psf.weights_x.len > 0)
+        camera.prep_psf.weights_x.ptr
+    else
+        null;
+    out.psf_weights_y = if (camera.prep_psf.weights_y.len > 0)
+        camera.prep_psf.weights_y.ptr
+    else
+        null;
+    out.psf_weights_2d = if (camera.prep_psf.weights_2d.len > 0)
+        camera.prep_psf.weights_2d.ptr
+    else
+        null;
     out.focal_px_x = @floatCast(focal_px.fx);
     out.focal_px_y = @floatCast(focal_px.fy);
     out.image_dist = @floatCast(camera.image_dist);
@@ -254,10 +354,147 @@ fn fillPoly(
     }
 }
 
+fn toCShaderPipe(
+    comptime T: type,
+    scratch_alloc: std.mem.Allocator,
+    pipe: *const ShaderPipeGpuDesc,
+) HipError!*const (if (T == f64) hip_c.RileyHipShaderPipeF64 else hip_c.RileyHipShaderPipeF32) {
+    const CPipeT = if (T == f64) hip_c.RileyHipShaderPipeF64 else hip_c.RileyHipShaderPipeF32;
+    const CStageT = if (T == f64) hip_c.RileyHipPipeStageF64 else hip_c.RileyHipPipeStageF32;
+    const CSrcT = if (T == f64) hip_c.RileyHipShaderSourceF64 else hip_c.RileyHipShaderSourceF32;
+    const CLutT = if (T == f64) hip_c.RileyHipLutF64 else hip_c.RileyHipLutF32;
+    const COpT = if (T == f64) hip_c.RileyHipResolverOpF64 else hip_c.RileyHipResolverOpF32;
+
+    const c_stages = scratch_alloc.alloc(CStageT, pipe.stages.len) catch {
+        return error.OutOfMemory;
+    };
+    for (pipe.stages, 0..) |st, ii| {
+        c_stages[ii] = .{
+            .stage_kind = st.stage_kind,
+            .src_reg_kind = st.src_reg_kind,
+            .src_reg_idx = st.src_reg_idx,
+            .src2_reg_kind = st.src2_reg_kind,
+            .src2_reg_idx = st.src2_reg_idx,
+            .alpha_reg_kind = st.alpha_reg_kind,
+            .alpha_reg_idx = st.alpha_reg_idx,
+            .dst_reg_kind = st.dst_reg_kind,
+            .dst_reg_idx = st.dst_reg_idx,
+            .source_idx = st.source_idx,
+            .lut_idx = st.lut_idx,
+            .flags = st.flags,
+            .p0 = @floatCast(st.p0),
+            .p1 = @floatCast(st.p1),
+            .p2 = @floatCast(st.p2),
+            .p3 = @floatCast(st.p3),
+        };
+    }
+
+    const c_sources = scratch_alloc.alloc(CSrcT, pipe.sources.len) catch {
+        return error.OutOfMemory;
+    };
+    for (pipe.sources, 0..) |src, ii| {
+        var extra: [18]T = undefined;
+        for (0..18) |kk| {
+            extra[kk] = @floatCast(src.shader_extra_params[kk]);
+        }
+        c_sources[ii] = .{
+            .shader_kind = src.shader_kind,
+            .coord_mode = src.coord_mode,
+            .shader_channels = src.shader_channels,
+            .uv_mode = src.uv_mode,
+            .tex_rows = src.tex_rows,
+            .tex_cols = src.tex_cols,
+            .tex_chans = src.tex_chans,
+            .tex_samp = src.tex_samp,
+            .shader_field = if (src.shader_field) |f| f.ptr else null,
+            .uv_coords = if (src.uv_coords) |u| u.ptr else null,
+            .tex_data = if (src.tex_data) |t| t.ptr else null,
+            .shader_const_val = @floatCast(src.shader_const_val),
+            .shader_linear_coeffs = .{
+                @floatCast(src.shader_linear_coeffs[0]),
+                @floatCast(src.shader_linear_coeffs[1]),
+                @floatCast(src.shader_linear_coeffs[2]),
+            },
+            .shader_extra_params = extra,
+            .shader_coord_scale = .{
+                @floatCast(src.shader_coord_scale[0]),
+                @floatCast(src.shader_coord_scale[1]),
+            },
+            .shader_coord_offset = .{
+                @floatCast(src.shader_coord_offset[0]),
+                @floatCast(src.shader_coord_offset[1]),
+            },
+            .shader_scale_mul = @floatCast(src.shader_scale_mul),
+            .shader_scale_add = @floatCast(src.shader_scale_add),
+            .shader_output_gain = @floatCast(src.shader_output_gain),
+            .shader_output_offset = @floatCast(src.shader_output_offset),
+        };
+    }
+
+    const c_luts = scratch_alloc.alloc(CLutT, pipe.luts.len) catch {
+        return error.OutOfMemory;
+    };
+    for (pipe.luts, 0..) |lut, ii| {
+        c_luts[ii] = .{
+            .first = @floatCast(lut.first),
+            .step = @floatCast(lut.step),
+            .len = @intCast(lut.values.len),
+            .values = if (lut.values.len > 0) lut.values.ptr else null,
+        };
+    }
+
+    const c_ops = scratch_alloc.alloc(COpT, pipe.expr_ops.len) catch {
+        return error.OutOfMemory;
+    };
+    for (pipe.expr_ops, 0..) |op, ii| {
+        c_ops[ii] = .{
+            .op_kind = op.op_kind,
+            .reg_kind = op.reg_kind,
+            .reg_idx = op.reg_idx,
+            .p0 = @floatCast(op.p0),
+            .p1 = @floatCast(op.p1),
+        };
+    }
+
+    const c_pipe = scratch_alloc.create(CPipeT) catch return error.OutOfMemory;
+    c_pipe.* = std.mem.zeroes(CPipeT);
+    c_pipe.stages_num = @intCast(pipe.stages.len);
+    c_pipe.sources_num = @intCast(pipe.sources.len);
+    c_pipe.luts_num = @intCast(pipe.luts.len);
+    c_pipe.constants_num = @intCast(pipe.constants.len);
+    c_pipe.resolver_kind = pipe.resolver_kind;
+    c_pipe.res_regs_num = pipe.res_regs_num;
+    c_pipe.res_aux_reg_kind = pipe.res_aux_reg_kind;
+    c_pipe.res_aux_reg_idx = pipe.res_aux_reg_idx;
+    c_pipe.res_lut_idx = pipe.res_lut_idx;
+    c_pipe.expr_ops_num = @intCast(pipe.expr_ops.len);
+    c_pipe.expr_consts_num = @intCast(pipe.expr_consts.len);
+    c_pipe.res_reg_kinds = pipe.res_reg_kinds;
+    c_pipe.res_reg_idxs = pipe.res_reg_idxs;
+    for (0..hip_c.RILEY_HIP_PIPE_MAX_REGS) |ii| {
+        c_pipe.res_weights[ii] = @floatCast(pipe.res_weights[ii]);
+    }
+    c_pipe.res_p0 = @floatCast(pipe.res_p0);
+    c_pipe.res_p1 = @floatCast(pipe.res_p1);
+    c_pipe.stages = if (c_stages.len > 0) c_stages.ptr else null;
+    c_pipe.sources = if (c_sources.len > 0) c_sources.ptr else null;
+    c_pipe.luts = if (c_luts.len > 0) c_luts.ptr else null;
+    c_pipe.constants = if (pipe.constants.len > 0) pipe.constants.ptr else null;
+    c_pipe.expr_ops = if (c_ops.len > 0) c_ops.ptr else null;
+    c_pipe.expr_consts = if (pipe.expr_consts.len > 0) pipe.expr_consts.ptr else null;
+    return c_pipe;
+}
+
 fn toCMesh(
+    comptime T: type,
     comptime CMeshT: type,
+    scratch_alloc: std.mem.Allocator,
     desc: MeshGpuDesc,
-) CMeshT {
+) HipError!CMeshT {
+    const c_pipe = if (desc.shader_pipe) |pipe|
+        try toCShaderPipe(T, scratch_alloc, pipe)
+    else
+        null;
     return .{
         .mesh_type = desc.mesh_type,
         .nodes_num = desc.nodes_num,
@@ -267,6 +504,7 @@ fn toCMesh(
         .coord_mode = desc.coord_mode,
         .shader_channels = desc.shader_channels,
         .normal_mode = desc.normal_mode,
+        .uv_mode = desc.uv_mode,
         .tex_rows = desc.tex_rows,
         .tex_cols = desc.tex_cols,
         .tex_chans = desc.tex_chans,
@@ -284,13 +522,12 @@ fn toCMesh(
             @floatCast(desc.shader_linear_coeffs[1]),
             @floatCast(desc.shader_linear_coeffs[2]),
         },
-        .shader_extra_params = .{
-            @floatCast(desc.shader_extra_params[0]),
-            @floatCast(desc.shader_extra_params[1]),
-            @floatCast(desc.shader_extra_params[2]),
-            @floatCast(desc.shader_extra_params[3]),
-            @floatCast(desc.shader_extra_params[4]),
-            @floatCast(desc.shader_extra_params[5]),
+        .shader_extra_params = blk: {
+            var arr: [18]if (CMeshT == hip_c.RileyHipMeshF64) f64 else f32 = undefined;
+            for (0..18) |ii| {
+                arr[ii] = @floatCast(desc.shader_extra_params[ii]);
+            }
+            break :blk arr;
         },
         .shader_coord_scale = .{
             @floatCast(desc.shader_coord_scale[0]),
@@ -304,5 +541,6 @@ fn toCMesh(
         .shader_scale_add = @floatCast(desc.shader_scale_add),
         .shader_output_gain = @floatCast(desc.shader_output_gain),
         .shader_output_offset = @floatCast(desc.shader_output_offset),
+        .shader_pipe = c_pipe,
     };
 }

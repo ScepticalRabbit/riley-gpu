@@ -39,6 +39,25 @@ extern "C" {
 #define RILEY_HIP_SHADER_LAMBERTIAN 6
 #define RILEY_HIP_SHADER_TEXTURE 7
 #define RILEY_HIP_SHADER_CHECKER_RGB 8
+#define RILEY_HIP_SHADER_QUADRATIC 9
+#define RILEY_HIP_SHADER_SINUSOIDAL 10
+#define RILEY_HIP_SHADER_CHECKER_SMOOTH 11
+#define RILEY_HIP_SHADER_SPECKLE 12
+
+// UV layout tags
+#define RILEY_HIP_UV_PER_NODE 0
+#define RILEY_HIP_UV_PER_ELEM_NODE 1
+
+// Texture sampler base tags (+ RILEY_HIP_TEX_LUT_LERP_BIT for LUT lerp)
+#define RILEY_HIP_TEX_SAMP_NEAREST 0
+#define RILEY_HIP_TEX_SAMP_LINEAR 1
+#define RILEY_HIP_TEX_SAMP_CATMULL_ROM 2
+#define RILEY_HIP_TEX_SAMP_MITCHELL_NETRAVALI 3
+#define RILEY_HIP_TEX_SAMP_CUBIC_BSPLINE 4
+#define RILEY_HIP_TEX_SAMP_LANCZOS2 5
+#define RILEY_HIP_TEX_SAMP_LANCZOS3 6
+#define RILEY_HIP_TEX_SAMP_QUINTIC_BSPLINE 7
+#define RILEY_HIP_TEX_LUT_LERP_BIT 16
 
 // Normal layout tags
 #define RILEY_HIP_NORMAL_NONE 0
@@ -65,6 +84,51 @@ extern "C" {
 #define RILEY_HIP_DISTORT_BROWN_CON_EXT_POLY 5
 #define RILEY_HIP_POLY_MAX_COEFFS 72
 
+// PSF mode tags matching luca.PreparedPSFMode
+#define RILEY_HIP_PSF_NONE 0
+#define RILEY_HIP_PSF_SEPARABLE 1
+#define RILEY_HIP_PSF_NONSEPARABLE 2
+
+// ShaderPipe register bank tags matching luca.RegisterKind
+#define RILEY_HIP_REG_CHANNEL 0
+#define RILEY_HIP_REG_FIELD 1
+#define RILEY_HIP_REG_PARAMETER 2
+#define RILEY_HIP_REG_CONSTANT 3
+
+// ShaderPipe stage tags
+#define RILEY_HIP_STAGE_SHADER 0
+#define RILEY_HIP_STAGE_GREY_TO_EMISSIVITY 1
+#define RILEY_HIP_STAGE_CLAMP 2
+#define RILEY_HIP_STAGE_AFFINE_MAP 3
+#define RILEY_HIP_STAGE_LUT_MAP 4
+#define RILEY_HIP_STAGE_BLEND 5
+#define RILEY_HIP_STAGE_NORMALISE 6
+
+// ShaderPipe resolver tags
+#define RILEY_HIP_RESOLVER_IDENTITY 0
+#define RILEY_HIP_RESOLVER_SUM 1
+#define RILEY_HIP_RESOLVER_MODULATE 2
+#define RILEY_HIP_RESOLVER_WEIGHTED_SUM 3
+#define RILEY_HIP_RESOLVER_GREYBODY_BOLOMETRIC 4
+#define RILEY_HIP_RESOLVER_GREYBODY_BAND 5
+#define RILEY_HIP_RESOLVER_GREYBODY_BAND_APPARENT_C 6
+#define RILEY_HIP_RESOLVER_EXPRESSION 7
+
+// ShaderPipe resolver expression op tags
+#define RILEY_HIP_OP_LOAD 0
+#define RILEY_HIP_OP_ADD 1
+#define RILEY_HIP_OP_SUBTRACT 2
+#define RILEY_HIP_OP_MULTIPLY 3
+#define RILEY_HIP_OP_DIVIDE 4
+#define RILEY_HIP_OP_POWER4 5
+#define RILEY_HIP_OP_CLAMP01 6
+#define RILEY_HIP_OP_CLAMP 7
+#define RILEY_HIP_OP_LUT 8
+#define RILEY_HIP_OP_STORE 9
+
+#define RILEY_HIP_PIPE_MAX_REGS 16
+#define RILEY_HIP_PIPE_MAX_STACK 16
+
 typedef struct RileyHipCameraF64 {
     uint32_t pixels_num_x;
     uint32_t pixels_num_y;
@@ -76,6 +140,16 @@ typedef struct RileyHipCameraF64 {
     uint32_t distort_has_tilt;
     uint32_t distort_poly_degree;
     uint32_t distort_poly_mode;
+    uint32_t psf_mode;
+    uint32_t psf_halo_px;
+    uint32_t psf_radius_x_subpx;
+    uint32_t psf_radius_y_subpx;
+    uint32_t psf_weights_x_len;
+    uint32_t psf_weights_y_len;
+    uint32_t psf_weights_2d_len;
+    const double *psf_weights_x;
+    const double *psf_weights_y;
+    const double *psf_weights_2d;
     double focal_px_x;
     double focal_px_y;
     double image_dist;
@@ -104,6 +178,16 @@ typedef struct RileyHipCameraF32 {
     uint32_t distort_has_tilt;
     uint32_t distort_poly_degree;
     uint32_t distort_poly_mode;
+    uint32_t psf_mode;
+    uint32_t psf_halo_px;
+    uint32_t psf_radius_x_subpx;
+    uint32_t psf_radius_y_subpx;
+    uint32_t psf_weights_x_len;
+    uint32_t psf_weights_y_len;
+    uint32_t psf_weights_2d_len;
+    const float *psf_weights_x;
+    const float *psf_weights_y;
+    const float *psf_weights_2d;
     float focal_px_x;
     float focal_px_y;
     float image_dist;
@@ -121,6 +205,170 @@ typedef struct RileyHipCameraF32 {
     float distort_poly_coeffs[RILEY_HIP_POLY_MAX_COEFFS];
 } RileyHipCameraF32;
 
+typedef struct RileyHipShaderSourceF64 {
+    uint32_t shader_kind;
+    uint32_t coord_mode;
+    uint32_t shader_channels;
+    uint32_t uv_mode;
+    uint32_t tex_rows;
+    uint32_t tex_cols;
+    uint32_t tex_chans;
+    uint32_t tex_samp;
+    const double *shader_field;
+    const double *uv_coords;
+    const double *tex_data;
+    double shader_const_val;
+    double shader_linear_coeffs[3];
+    double shader_extra_params[18];
+    double shader_coord_scale[2];
+    double shader_coord_offset[2];
+    double shader_scale_mul;
+    double shader_scale_add;
+    double shader_output_gain;
+    double shader_output_offset;
+} RileyHipShaderSourceF64;
+
+typedef struct RileyHipShaderSourceF32 {
+    uint32_t shader_kind;
+    uint32_t coord_mode;
+    uint32_t shader_channels;
+    uint32_t uv_mode;
+    uint32_t tex_rows;
+    uint32_t tex_cols;
+    uint32_t tex_chans;
+    uint32_t tex_samp;
+    const float *shader_field;
+    const float *uv_coords;
+    const float *tex_data;
+    float shader_const_val;
+    float shader_linear_coeffs[3];
+    float shader_extra_params[18];
+    float shader_coord_scale[2];
+    float shader_coord_offset[2];
+    float shader_scale_mul;
+    float shader_scale_add;
+    float shader_output_gain;
+    float shader_output_offset;
+} RileyHipShaderSourceF32;
+
+typedef struct RileyHipPipeStageF64 {
+    uint32_t stage_kind;
+    uint32_t src_reg_kind;
+    uint32_t src_reg_idx;
+    uint32_t src2_reg_kind;
+    uint32_t src2_reg_idx;
+    uint32_t alpha_reg_kind;
+    uint32_t alpha_reg_idx;
+    uint32_t dst_reg_kind;
+    uint32_t dst_reg_idx;
+    uint32_t source_idx;
+    uint32_t lut_idx;
+    uint32_t flags;
+    double p0;
+    double p1;
+    double p2;
+    double p3;
+} RileyHipPipeStageF64;
+
+typedef struct RileyHipPipeStageF32 {
+    uint32_t stage_kind;
+    uint32_t src_reg_kind;
+    uint32_t src_reg_idx;
+    uint32_t src2_reg_kind;
+    uint32_t src2_reg_idx;
+    uint32_t alpha_reg_kind;
+    uint32_t alpha_reg_idx;
+    uint32_t dst_reg_kind;
+    uint32_t dst_reg_idx;
+    uint32_t source_idx;
+    uint32_t lut_idx;
+    uint32_t flags;
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+} RileyHipPipeStageF32;
+
+typedef struct RileyHipLutF64 {
+    double first;
+    double step;
+    uint32_t len;
+    const double *values;
+} RileyHipLutF64;
+
+typedef struct RileyHipLutF32 {
+    float first;
+    float step;
+    uint32_t len;
+    const float *values;
+} RileyHipLutF32;
+
+typedef struct RileyHipResolverOpF64 {
+    uint32_t op_kind;
+    uint32_t reg_kind;
+    uint32_t reg_idx;
+    double p0;
+    double p1;
+} RileyHipResolverOpF64;
+
+typedef struct RileyHipResolverOpF32 {
+    uint32_t op_kind;
+    uint32_t reg_kind;
+    uint32_t reg_idx;
+    float p0;
+    float p1;
+} RileyHipResolverOpF32;
+
+typedef struct RileyHipShaderPipeF64 {
+    uint32_t stages_num;
+    uint32_t sources_num;
+    uint32_t luts_num;
+    uint32_t constants_num;
+    uint32_t resolver_kind;
+    uint32_t res_regs_num;
+    uint32_t res_aux_reg_kind;
+    uint32_t res_aux_reg_idx;
+    uint32_t res_lut_idx;
+    uint32_t expr_ops_num;
+    uint32_t expr_consts_num;
+    uint32_t res_reg_kinds[RILEY_HIP_PIPE_MAX_REGS];
+    uint32_t res_reg_idxs[RILEY_HIP_PIPE_MAX_REGS];
+    double res_weights[RILEY_HIP_PIPE_MAX_REGS];
+    double res_p0;
+    double res_p1;
+    const RileyHipPipeStageF64 *stages;
+    const RileyHipShaderSourceF64 *sources;
+    const RileyHipLutF64 *luts;
+    const double *constants;
+    const RileyHipResolverOpF64 *expr_ops;
+    const double *expr_consts;
+} RileyHipShaderPipeF64;
+
+typedef struct RileyHipShaderPipeF32 {
+    uint32_t stages_num;
+    uint32_t sources_num;
+    uint32_t luts_num;
+    uint32_t constants_num;
+    uint32_t resolver_kind;
+    uint32_t res_regs_num;
+    uint32_t res_aux_reg_kind;
+    uint32_t res_aux_reg_idx;
+    uint32_t res_lut_idx;
+    uint32_t expr_ops_num;
+    uint32_t expr_consts_num;
+    uint32_t res_reg_kinds[RILEY_HIP_PIPE_MAX_REGS];
+    uint32_t res_reg_idxs[RILEY_HIP_PIPE_MAX_REGS];
+    float res_weights[RILEY_HIP_PIPE_MAX_REGS];
+    float res_p0;
+    float res_p1;
+    const RileyHipPipeStageF32 *stages;
+    const RileyHipShaderSourceF32 *sources;
+    const RileyHipLutF32 *luts;
+    const float *constants;
+    const RileyHipResolverOpF32 *expr_ops;
+    const float *expr_consts;
+} RileyHipShaderPipeF32;
+
 typedef struct RileyHipMeshF64 {
     uint32_t mesh_type;
     uint32_t nodes_num;
@@ -130,6 +378,7 @@ typedef struct RileyHipMeshF64 {
     uint32_t coord_mode;
     uint32_t shader_channels;
     uint32_t normal_mode;
+    uint32_t uv_mode;
     uint32_t tex_rows;
     uint32_t tex_cols;
     uint32_t tex_chans;
@@ -143,13 +392,14 @@ typedef struct RileyHipMeshF64 {
     const double *tex_data;
     double shader_const_val;
     double shader_linear_coeffs[3];
-    double shader_extra_params[6];
+    double shader_extra_params[18];
     double shader_coord_scale[2];
     double shader_coord_offset[2];
     double shader_scale_mul;
     double shader_scale_add;
     double shader_output_gain;
     double shader_output_offset;
+    const RileyHipShaderPipeF64 *shader_pipe;
 } RileyHipMeshF64;
 
 typedef struct RileyHipMeshF32 {
@@ -161,6 +411,7 @@ typedef struct RileyHipMeshF32 {
     uint32_t coord_mode;
     uint32_t shader_channels;
     uint32_t normal_mode;
+    uint32_t uv_mode;
     uint32_t tex_rows;
     uint32_t tex_cols;
     uint32_t tex_chans;
@@ -174,13 +425,14 @@ typedef struct RileyHipMeshF32 {
     const float *tex_data;
     float shader_const_val;
     float shader_linear_coeffs[3];
-    float shader_extra_params[6];
+    float shader_extra_params[18];
     float shader_coord_scale[2];
     float shader_coord_offset[2];
     float shader_scale_mul;
     float shader_scale_add;
     float shader_output_gain;
     float shader_output_offset;
+    const RileyHipShaderPipeF32 *shader_pipe;
 } RileyHipMeshF32;
 
 int riley_hip_smoke_add_f64(

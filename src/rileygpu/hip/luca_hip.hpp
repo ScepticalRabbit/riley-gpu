@@ -21,6 +21,7 @@ struct CameraDeviceParams {
     uint32_t tile_size;
     uint32_t solver_mode;
     uint32_t out_channels;
+    uint32_t psf_halo_px;
     T focal_px_x;
     T focal_px_y;
     T image_dist;

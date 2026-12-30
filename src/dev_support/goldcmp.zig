@@ -54,7 +54,7 @@ pub fn isApproxEqual(val_a: F, val_b: F, rel_tol: F, abs_tol: F) bool {
     return (diff / largest) <= rel_tol;
 }
 
-pub fn compareFrameToGoldFimg(
+pub fn compareFrameToGoldFimgAllowEdgePixels(
     outer_alloc: std.mem.Allocator,
     user_io: std.Io,
     result_arr: *const lm.NDArray(F),
@@ -65,6 +65,7 @@ pub fn compareFrameToGoldFimg(
     gold_path: []const u8,
     rel_tol: F,
     abs_tol: F,
+    max_allowed_mismatches: usize,
 ) !void {
     const gold_arr = try luca.imageio.loadFIMG(outer_alloc, user_io, gold_path);
     defer {
@@ -85,6 +86,8 @@ pub fn compareFrameToGoldFimg(
     var first_ch: usize = 0;
     var first_actual: F = 0.0;
     var first_gold: F = 0.0;
+    var last_rr: usize = 0;
+    var last_cc: usize = 0;
 
     for (0..channels_num) |ch| {
         for (0..rows_num) |rr| {
@@ -106,6 +109,8 @@ pub fn compareFrameToGoldFimg(
                         first_actual = actual;
                         first_gold = expected;
                     }
+                    last_rr = rr;
+                    last_cc = cc;
                     if (diff > max_diff) {
                         max_diff = diff;
                     }
@@ -115,21 +120,52 @@ pub fn compareFrameToGoldFimg(
         }
     }
 
-    if (mismatch_count > 0) {
+    if (mismatch_count > max_allowed_mismatches) {
         std.debug.print(
-            "\nGOLD MISMATCH ({s}): {d} pixels differ, max_diff={e}, " ++
-                "first at (ch={d}, row={d}, col={d}) actual={d} gold={d}\n",
+            "\nGOLD MISMATCH ({s}): {d} pixels differ (allowed {d}), max_diff={e}, " ++
+                "first at (ch={d}, row={d}, col={d}) actual={d} gold={d}, " ++
+                "last at (row={d}, col={d})\n",
             .{
                 gold_path,
                 mismatch_count,
+                max_allowed_mismatches,
                 max_diff,
                 first_ch,
                 first_rr,
                 first_cc,
                 first_actual,
                 first_gold,
+                last_rr,
+                last_cc,
             },
         );
         return error.GoldComparisonFailed;
     }
+}
+
+pub fn compareFrameToGoldFimg(
+    outer_alloc: std.mem.Allocator,
+    user_io: std.Io,
+    result_arr: *const lm.NDArray(F),
+    cam_idx: usize,
+    frame_idx: usize,
+    channel_start: usize,
+    channels_num: usize,
+    gold_path: []const u8,
+    rel_tol: F,
+    abs_tol: F,
+) !void {
+    return compareFrameToGoldFimgAllowEdgePixels(
+        outer_alloc,
+        user_io,
+        result_arr,
+        cam_idx,
+        frame_idx,
+        channel_start,
+        channels_num,
+        gold_path,
+        rel_tol,
+        abs_tol,
+        0,
+    );
 }

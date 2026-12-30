@@ -319,29 +319,32 @@ __global__ void calc_elem_bounds_kernel(
         obs_y_max += static_cast<T>(1.0);
     }
 
-    const T width_f = static_cast<T>(camera.pixels_num_x);
-    const T height_f = static_cast<T>(camera.pixels_num_y);
-    if (obs_x_max < static_cast<T>(0.0) || obs_x_min > width_f ||
-        obs_y_max < static_cast<T>(0.0) || obs_y_min > height_f)
+    const int32_t halo = static_cast<int32_t>(camera.psf_halo_px);
+    const T min_x_bound = static_cast<T>(-halo);
+    const T min_y_bound = static_cast<T>(-halo);
+    const T max_x_bound = static_cast<T>(static_cast<int32_t>(camera.pixels_num_x) + halo);
+    const T max_y_bound = static_cast<T>(static_cast<int32_t>(camera.pixels_num_y) + halo);
+    if (obs_x_max < min_x_bound || obs_x_min > max_x_bound ||
+        obs_y_max < min_y_bound || obs_y_min > max_y_bound)
     {
         bounds_out[elem_idx] = out;
         return;
     }
 
     const int32_t px_min = lagomath_gpu::max_val(
-        static_cast<int32_t>(0),
+        -halo,
         static_cast<int32_t>(floor(obs_x_min))
     );
     const int32_t px_max = lagomath_gpu::min_val(
-        static_cast<int32_t>(camera.pixels_num_x) - 1,
+        static_cast<int32_t>(camera.pixels_num_x) + halo - 1,
         static_cast<int32_t>(ceil(obs_x_max))
     );
     const int32_t py_min = lagomath_gpu::max_val(
-        static_cast<int32_t>(0),
+        -halo,
         static_cast<int32_t>(floor(obs_y_min))
     );
     const int32_t py_max = lagomath_gpu::min_val(
-        static_cast<int32_t>(camera.pixels_num_y) - 1,
+        static_cast<int32_t>(camera.pixels_num_y) + halo - 1,
         static_cast<int32_t>(ceil(obs_y_max))
     );
 
@@ -350,15 +353,15 @@ __global__ void calc_elem_bounds_kernel(
         return;
     }
 
-    out.tile_x_min = static_cast<uint32_t>(px_min) / camera.tile_size;
+    out.tile_x_min = static_cast<uint32_t>(px_min + halo) / camera.tile_size;
     out.tile_x_max = lagomath_gpu::min_val(
         tiles_x - 1,
-        static_cast<uint32_t>(px_max) / camera.tile_size
+        static_cast<uint32_t>(px_max + halo) / camera.tile_size
     );
-    out.tile_y_min = static_cast<uint32_t>(py_min) / camera.tile_size;
+    out.tile_y_min = static_cast<uint32_t>(py_min + halo) / camera.tile_size;
     out.tile_y_max = lagomath_gpu::min_val(
         tiles_y - 1,
-        static_cast<uint32_t>(py_max) / camera.tile_size
+        static_cast<uint32_t>(py_max + halo) / camera.tile_size
     );
     out.visible = 1;
     bounds_out[elem_idx] = out;

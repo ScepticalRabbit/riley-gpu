@@ -96,6 +96,16 @@ pub const ShaderMonoInput = luca.ShaderMonoInput;
 pub const ShaderPipeInput = luca.ShaderPipeInput;
 pub const ShaderPipeStageInput = luca.ShaderPipeStageInput;
 pub const PipeSourceInput = luca.PipeSourceInput;
+pub const Register = luca.Register;
+pub const RegisterKind = luca.RegisterKind;
+pub const ResolverInput = luca.ResolverInput;
+pub const ResolverOp = luca.ResolverOp;
+pub const LookupTable = luca.LookupTable;
+pub const SpeckleInput = luca.SpeckleInput;
+pub const SpeckleParams = luca.SpeckleParams;
+pub const Disk2DParams = luca.Disk2DParams;
+pub const Gaussian2DParams = luca.Gaussian2DParams;
+pub const Perlin2DParams = luca.Perlin2DParams;
 pub const NodalInput = luca.NodalInput;
 pub const ElemInput = luca.ElemInput;
 pub const FuncInput = luca.FuncInput;
@@ -228,8 +238,10 @@ pub fn rasterIntoGPU(
     defer arena.deinit();
     const scratch_alloc = arena.allocator();
 
-    const packed_connects = try scratch_alloc.alloc([]u32, meshes.len);
-    for (meshes, 0..) |mesh_inp, mm| {
+    const active_meshes = try luca.meshsubtess.preprocessMeshes(scratch_alloc, meshes);
+
+    const packed_connects = try scratch_alloc.alloc([]u32, active_meshes.len);
+    for (active_meshes, 0..) |mesh_inp, mm| {
         const total_indices = mesh_inp.connect.table_mem.len;
         const conn_u32 = try scratch_alloc.alloc(u32, total_indices);
         for (mesh_inp.connect.table_mem, 0..) |node_idx, ii| {
@@ -238,7 +250,7 @@ pub fn rasterIntoGPU(
         packed_connects[mm] = conn_u32;
     }
 
-    const mesh_descs = try scratch_alloc.alloc(hip_backend.MeshGpuDesc, meshes.len);
+    const mesh_descs = try scratch_alloc.alloc(hip_backend.MeshGpuDesc, active_meshes.len);
 
     var out_dir_opt: ?std.Io.Dir = null;
     defer if (out_dir_opt) |dir| dir.close(user_io);
@@ -259,7 +271,7 @@ pub fn rasterIntoGPU(
         const frame_buf = try scratch_alloc.alloc(F, out_chans * plane_stride);
 
         for (0..summary.frames_num) |ff| {
-            for (meshes, 0..) |mesh_inp, mm| {
+            for (active_meshes, 0..) |mesh_inp, mm| {
                 mesh_descs[mm] = try buildMeshGpuDesc(
                     scratch_alloc,
                     &cam_prep,
@@ -363,7 +375,7 @@ fn buildMeshGpuDesc(
         .shader_output_offset = 0.0,
     };
 
-    // Handle single-source pipe shaders (rgb_pipe, multifield_pipe, mono_pipe).
+    // Handle shader pipes (mono_pipe, ir_pipe, rgb_pipe, multifield_pipe).
     const active_pipe: ?luca.ShaderPipeInput = switch (render_format) {
         .mono => mesh_inp.shaders.mono_pipe,
         .ir => mesh_inp.shaders.ir_pipe,
@@ -371,7 +383,11 @@ fn buildMeshGpuDesc(
         .multifield => mesh_inp.shaders.multifield_pipe,
     };
     if (active_pipe) |pipe| {
-        if (pipe.stages.len == 1 and pipe.stages[0] == .shader) {
+        if (pipe.stages.len == 1 and
+            pipe.stages[0] == .shader and
+            pipe.resolver == .identity and
+            pipe.stages[0].shader.shader != .func_multi)
+        {
             try applyPipeSourceDesc(
                 scratch_alloc,
                 cam_prep,
@@ -383,7 +399,16 @@ fn buildMeshGpuDesc(
             );
             return desc;
         }
-        return error.UnsupportedShaderPipe;
+        desc.shader_pipe = try buildShaderPipeGpuDesc(
+            scratch_alloc,
+            cam_prep,
+            mesh_inp,
+            disp_frame,
+            pipe,
+            frame_idx,
+            &desc,
+        );
+        return desc;
     }
 
     const mono_shader = switch (render_format) {
@@ -401,13 +426,343 @@ fn buildMeshGpuDesc(
         .elem => |elem_inp| {
             applyElemDesc(elems_num, frame_idx, elem_inp, &desc);
         },
-        .tex_u8 => |tex_inp| try applyTexDesc(u8, 1, scratch_alloc, tex_inp, &desc),
-        .tex_u16 => |tex_inp| try applyTexDesc(u16, 1, scratch_alloc, tex_inp, &desc),
-        .tex_f => |tex_inp| try applyTexDesc(F, 1, scratch_alloc, tex_inp, &desc),
-        .speckle => return error.UnsupportedShaderType,
+        .tex_u8 => |tex_inp| try applyTexDesc(u8, 1, scratch_alloc, mesh_inp, tex_inp, &desc),
+        .tex_u16 => |tex_inp| try applyTexDesc(u16, 1, scratch_alloc, mesh_inp, tex_inp, &desc),
+        .tex_f => |tex_inp| try applyTexDesc(F, 1, scratch_alloc, mesh_inp, tex_inp, &desc),
+        .speckle => |sp_inp| try applySpeckleDesc(scratch_alloc, mesh_inp, sp_inp, &desc),
     }
 
     return desc;
+}
+
+fn encodeRegKind(kind: luca.RegisterKind) u32 {
+    return switch (kind) {
+        .channel => hip_c.RILEY_HIP_REG_CHANNEL,
+        .field => hip_c.RILEY_HIP_REG_FIELD,
+        .parameter => hip_c.RILEY_HIP_REG_PARAMETER,
+        .constant => hip_c.RILEY_HIP_REG_CONSTANT,
+    };
+}
+
+fn meshDescToSource(desc: hip_backend.MeshGpuDesc) hip_backend.ShaderSourceGpuDesc {
+    return .{
+        .shader_kind = desc.shader_kind,
+        .coord_mode = desc.coord_mode,
+        .shader_channels = desc.shader_channels,
+        .uv_mode = desc.uv_mode,
+        .tex_rows = desc.tex_rows,
+        .tex_cols = desc.tex_cols,
+        .tex_chans = desc.tex_chans,
+        .tex_samp = desc.tex_samp,
+        .shader_field = desc.shader_field,
+        .uv_coords = desc.uv_coords,
+        .tex_data = desc.tex_data,
+        .shader_const_val = desc.shader_const_val,
+        .shader_linear_coeffs = desc.shader_linear_coeffs,
+        .shader_extra_params = desc.shader_extra_params,
+        .shader_coord_scale = desc.shader_coord_scale,
+        .shader_coord_offset = desc.shader_coord_offset,
+        .shader_scale_mul = desc.shader_scale_mul,
+        .shader_scale_add = desc.shader_scale_add,
+        .shader_output_gain = desc.shader_output_gain,
+        .shader_output_offset = desc.shader_output_offset,
+    };
+}
+
+fn buildShaderPipeGpuDesc(
+    scratch_alloc: std.mem.Allocator,
+    cam_prep: *const luca.cameraprojops.CameraPrepared,
+    mesh_inp: *const luca.MeshInput,
+    disp_frame: ?[]const F,
+    pipe: luca.ShaderPipeInput,
+    frame_idx: usize,
+    mesh_desc: *hip_backend.MeshGpuDesc,
+) !*const hip_backend.ShaderPipeGpuDesc {
+    var stages_list = std.ArrayList(hip_backend.PipeStageGpuDesc).empty;
+    var sources_list = std.ArrayList(hip_backend.ShaderSourceGpuDesc).empty;
+    var luts_list = std.ArrayList(hip_backend.LutGpuDesc).empty;
+
+    for (pipe.stages) |stage| {
+        switch (stage) {
+            .shader => |sh_stage| {
+                if (sh_stage.shader == .func_multi) {
+                    const fm = sh_stage.shader.func_multi;
+                    for (fm.channels, 0..) |fch, ch_idx| {
+                        var tmp = mesh_desc.*;
+                        tmp.shader_extra_params = @splat(0.0);
+                        try applyFuncDesc(
+                            scratch_alloc,
+                            cam_prep,
+                            mesh_inp,
+                            disp_frame,
+                            .{
+                                .uvs = fm.uvs,
+                                .builtin = fch.builtin,
+                                .params = fch.params,
+                                .coord_mode = fm.coord_mode,
+                                .output_gain = fch.output_gain,
+                                .output_offset = fch.output_offset,
+                                .scaling = fch.scaling,
+                            },
+                            false,
+                            &tmp,
+                        );
+                        if (tmp.normals_xyz != null) {
+                            mesh_desc.normal_mode = tmp.normal_mode;
+                            mesh_desc.normals_xyz = tmp.normals_xyz;
+                        }
+                        const src_idx: u32 = @intCast(sources_list.items.len);
+                        try sources_list.append(scratch_alloc, meshDescToSource(tmp));
+                        try stages_list.append(scratch_alloc, .{
+                            .stage_kind = hip_c.RILEY_HIP_STAGE_SHADER,
+                            .dst_reg_kind = encodeRegKind(sh_stage.register_dest.kind),
+                            .dst_reg_idx = @as(u32, sh_stage.register_dest.index) +
+                                @as(u32, @intCast(ch_idx)),
+                            .source_idx = src_idx,
+                        });
+                    }
+                } else {
+                    var tmp = mesh_desc.*;
+                    tmp.shader_extra_params = @splat(0.0);
+                    try applyPipeSourceDesc(
+                        scratch_alloc,
+                        cam_prep,
+                        mesh_inp,
+                        disp_frame,
+                        sh_stage.shader,
+                        frame_idx,
+                        &tmp,
+                    );
+                    if (tmp.normals_xyz != null) {
+                        mesh_desc.normal_mode = tmp.normal_mode;
+                        mesh_desc.normals_xyz = tmp.normals_xyz;
+                    }
+                    const src_idx: u32 = @intCast(sources_list.items.len);
+                    try sources_list.append(scratch_alloc, meshDescToSource(tmp));
+                    try stages_list.append(scratch_alloc, .{
+                        .stage_kind = hip_c.RILEY_HIP_STAGE_SHADER,
+                        .dst_reg_kind = encodeRegKind(sh_stage.register_dest.kind),
+                        .dst_reg_idx = @intCast(sh_stage.register_dest.index),
+                        .source_idx = src_idx,
+                    });
+                }
+            },
+            .grey_to_emissivity => |g| {
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_GREY_TO_EMISSIVITY,
+                    .src_reg_kind = encodeRegKind(g.register_source.kind),
+                    .src_reg_idx = @intCast(g.register_source.index),
+                    .dst_reg_kind = encodeRegKind(g.register_dest.kind),
+                    .dst_reg_idx = @intCast(g.register_dest.index),
+                    .p0 = g.emissivity_at_black,
+                    .p1 = g.emissivity_at_white,
+                    .p2 = g.greylevel_at_black,
+                    .p3 = g.greylevel_at_white,
+                });
+            },
+            .clamp => |c| {
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_CLAMP,
+                    .src_reg_kind = encodeRegKind(c.register_source.kind),
+                    .src_reg_idx = @intCast(c.register_source.index),
+                    .dst_reg_kind = encodeRegKind(c.register_dest.kind),
+                    .dst_reg_idx = @intCast(c.register_dest.index),
+                    .p0 = c.lower,
+                    .p1 = c.upper,
+                });
+            },
+            .affine_map => |a| {
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_AFFINE_MAP,
+                    .src_reg_kind = encodeRegKind(a.register_source.kind),
+                    .src_reg_idx = @intCast(a.register_source.index),
+                    .dst_reg_kind = encodeRegKind(a.register_dest.kind),
+                    .dst_reg_idx = @intCast(a.register_dest.index),
+                    .p0 = a.gain,
+                    .p1 = a.offset,
+                });
+            },
+            .lut_map => |l| {
+                const lut_idx: u32 = @intCast(luts_list.items.len);
+                try luts_list.append(scratch_alloc, .{
+                    .first = l.lookup.first,
+                    .step = l.lookup.step,
+                    .values = l.lookup.values,
+                });
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_LUT_MAP,
+                    .src_reg_kind = encodeRegKind(l.register_source.kind),
+                    .src_reg_idx = @intCast(l.register_source.index),
+                    .dst_reg_kind = encodeRegKind(l.register_dest.kind),
+                    .dst_reg_idx = @intCast(l.register_dest.index),
+                    .lut_idx = lut_idx,
+                });
+            },
+            .blend => |b| {
+                const alpha_is_reg: u32 = if (b.alpha == .register) 1 else 0;
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_BLEND,
+                    .src_reg_kind = encodeRegKind(b.a.kind),
+                    .src_reg_idx = @intCast(b.a.index),
+                    .src2_reg_kind = encodeRegKind(b.b.kind),
+                    .src2_reg_idx = @intCast(b.b.index),
+                    .alpha_reg_kind = if (b.alpha == .register)
+                        encodeRegKind(b.alpha.register.kind)
+                    else
+                        0,
+                    .alpha_reg_idx = if (b.alpha == .register)
+                        @intCast(b.alpha.register.index)
+                    else
+                        0,
+                    .dst_reg_kind = encodeRegKind(b.register_dest.kind),
+                    .dst_reg_idx = @intCast(b.register_dest.index),
+                    .flags = alpha_is_reg,
+                    .p0 = if (b.alpha == .fixed) b.alpha.fixed else 0.0,
+                });
+            },
+            .normalise => |n| {
+                try stages_list.append(scratch_alloc, .{
+                    .stage_kind = hip_c.RILEY_HIP_STAGE_NORMALISE,
+                    .src_reg_kind = encodeRegKind(n.register_source.kind),
+                    .src_reg_idx = @intCast(n.register_source.index),
+                    .dst_reg_kind = encodeRegKind(n.register_dest.kind),
+                    .dst_reg_idx = @intCast(n.register_dest.index),
+                    .flags = @intCast(n.components),
+                });
+            },
+        }
+    }
+
+    const out_pipe = try scratch_alloc.create(hip_backend.ShaderPipeGpuDesc);
+    out_pipe.* = .{
+        .constants = pipe.constants,
+    };
+
+    switch (pipe.resolver) {
+        .identity => |regs| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_IDENTITY;
+            out_pipe.res_regs_num = @intCast(regs.len);
+            for (regs, 0..) |r, ii| {
+                out_pipe.res_reg_kinds[ii] = encodeRegKind(r.kind);
+                out_pipe.res_reg_idxs[ii] = @intCast(r.index);
+            }
+        },
+        .sum => |regs| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_SUM;
+            out_pipe.res_regs_num = @intCast(regs.len);
+            for (regs, 0..) |r, ii| {
+                out_pipe.res_reg_kinds[ii] = encodeRegKind(r.kind);
+                out_pipe.res_reg_idxs[ii] = @intCast(r.index);
+            }
+        },
+        .modulate => |m| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_MODULATE;
+            out_pipe.res_regs_num = @intCast(m.register_sources.len);
+            for (m.register_sources, 0..) |r, ii| {
+                out_pipe.res_reg_kinds[ii] = encodeRegKind(r.kind);
+                out_pipe.res_reg_idxs[ii] = @intCast(r.index);
+            }
+            out_pipe.res_aux_reg_kind = encodeRegKind(m.factor.kind);
+            out_pipe.res_aux_reg_idx = @intCast(m.factor.index);
+            out_pipe.res_p0 = m.ambient;
+            out_pipe.res_p1 = m.gain;
+        },
+        .weighted_sum => |w| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_WEIGHTED_SUM;
+            out_pipe.res_regs_num = @intCast(w.register_sources.len);
+            for (w.register_sources, w.weights, 0..) |r, wt, ii| {
+                out_pipe.res_reg_kinds[ii] = encodeRegKind(r.kind);
+                out_pipe.res_reg_idxs[ii] = @intCast(r.index);
+                out_pipe.res_weights[ii] = wt;
+            }
+        },
+        .greybody_bolometric => |g| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_GREYBODY_BOLOMETRIC;
+            out_pipe.res_reg_kinds[0] = encodeRegKind(g.temperature.kind);
+            out_pipe.res_reg_idxs[0] = @intCast(g.temperature.index);
+            out_pipe.res_aux_reg_kind = encodeRegKind(g.emissivity.kind);
+            out_pipe.res_aux_reg_idx = @intCast(g.emissivity.index);
+        },
+        .greybody_band => |g| {
+            const lut_idx: u32 = @intCast(luts_list.items.len);
+            try luts_list.append(scratch_alloc, .{
+                .first = g.radiance.first,
+                .step = g.radiance.step,
+                .values = g.radiance.values,
+            });
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_GREYBODY_BAND;
+            out_pipe.res_reg_kinds[0] = encodeRegKind(g.temperature.kind);
+            out_pipe.res_reg_idxs[0] = @intCast(g.temperature.index);
+            out_pipe.res_aux_reg_kind = encodeRegKind(g.emissivity.kind);
+            out_pipe.res_aux_reg_idx = @intCast(g.emissivity.index);
+            out_pipe.res_lut_idx = lut_idx;
+        },
+        .greybody_band_apparent_c => |g| {
+            const lut_idx: u32 = @intCast(luts_list.items.len);
+            try luts_list.append(scratch_alloc, .{
+                .first = g.radiance.first,
+                .step = g.radiance.step,
+                .values = g.radiance.values,
+            });
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_GREYBODY_BAND_APPARENT_C;
+            out_pipe.res_reg_kinds[0] = encodeRegKind(g.temperature.kind);
+            out_pipe.res_reg_idxs[0] = @intCast(g.temperature.index);
+            out_pipe.res_aux_reg_kind = encodeRegKind(g.emissivity.kind);
+            out_pipe.res_aux_reg_idx = @intCast(g.emissivity.index);
+            out_pipe.res_lut_idx = lut_idx;
+            out_pipe.res_p0 = g.radiance.sample(g.ambient_k);
+        },
+        .expression => |expr| {
+            out_pipe.resolver_kind = hip_c.RILEY_HIP_RESOLVER_EXPRESSION;
+            const lut_base: u32 = @intCast(luts_list.items.len);
+            for (expr.lookups) |lut| {
+                try luts_list.append(scratch_alloc, .{
+                    .first = lut.first,
+                    .step = lut.step,
+                    .values = lut.values,
+                });
+            }
+            const ops_arr = try scratch_alloc.alloc(
+                hip_backend.ResolverOpGpuDesc,
+                expr.operations.len,
+            );
+            for (expr.operations, 0..) |op, ii| {
+                ops_arr[ii] = switch (op) {
+                    .load => |r| .{
+                        .op_kind = hip_c.RILEY_HIP_OP_LOAD,
+                        .reg_kind = encodeRegKind(r.kind),
+                        .reg_idx = @intCast(r.index),
+                    },
+                    .add => .{ .op_kind = hip_c.RILEY_HIP_OP_ADD },
+                    .subtract => .{ .op_kind = hip_c.RILEY_HIP_OP_SUBTRACT },
+                    .multiply => .{ .op_kind = hip_c.RILEY_HIP_OP_MULTIPLY },
+                    .divide => .{ .op_kind = hip_c.RILEY_HIP_OP_DIVIDE },
+                    .power4 => .{ .op_kind = hip_c.RILEY_HIP_OP_POWER4 },
+                    .clamp01 => .{ .op_kind = hip_c.RILEY_HIP_OP_CLAMP01 },
+                    .clamp => |b| .{
+                        .op_kind = hip_c.RILEY_HIP_OP_CLAMP,
+                        .p0 = b.lower,
+                        .p1 = b.upper,
+                    },
+                    .lut => |idx| .{
+                        .op_kind = hip_c.RILEY_HIP_OP_LUT,
+                        .reg_idx = lut_base + @as(u32, idx),
+                    },
+                    .store => |idx| .{
+                        .op_kind = hip_c.RILEY_HIP_OP_STORE,
+                        .reg_idx = @intCast(idx),
+                    },
+                };
+            }
+            out_pipe.expr_ops = ops_arr;
+            out_pipe.expr_consts = expr.constants;
+        },
+    }
+
+    out_pipe.stages = stages_list.items;
+    out_pipe.sources = sources_list.items;
+    out_pipe.luts = luts_list.items;
+    return out_pipe;
 }
 
 fn applyPipeSourceDesc(
@@ -424,12 +779,12 @@ fn applyPipeSourceDesc(
     switch (source) {
         .nodal => |nodal_inp| applyNodalDesc(nodes_num, frame_idx, nodal_inp, desc),
         .elem => |elem_inp| applyElemDesc(elems_num, frame_idx, elem_inp, desc),
-        .tex_u8 => |tex_inp| try applyTexDesc(u8, 1, scratch_alloc, tex_inp, desc),
-        .tex_u16 => |tex_inp| try applyTexDesc(u16, 1, scratch_alloc, tex_inp, desc),
-        .tex_f => |tex_inp| try applyTexDesc(F, 1, scratch_alloc, tex_inp, desc),
-        .tex_rgb_u8 => |tex_inp| try applyTexDesc(u8, 3, scratch_alloc, tex_inp, desc),
-        .tex_rgb_u16 => |tex_inp| try applyTexDesc(u16, 3, scratch_alloc, tex_inp, desc),
-        .tex_rgb_f => |tex_inp| try applyTexDesc(F, 3, scratch_alloc, tex_inp, desc),
+        .tex_u8 => |tex_inp| try applyTexDesc(u8, 1, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_u16 => |tex_inp| try applyTexDesc(u16, 1, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_f => |tex_inp| try applyTexDesc(F, 1, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_rgb_u8 => |tex_inp| try applyTexDesc(u8, 3, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_rgb_u16 => |tex_inp| try applyTexDesc(u16, 3, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_rgb_f => |tex_inp| try applyTexDesc(F, 3, scratch_alloc, mesh_inp, tex_inp, desc),
         .func => |func_inp| try applyFuncDesc(
             scratch_alloc,
             cam_prep,
@@ -448,7 +803,49 @@ fn applyPipeSourceDesc(
             true,
             desc,
         ),
+        .speckle => |sp_inp| try applySpeckleDesc(scratch_alloc, mesh_inp, sp_inp, desc),
         else => return error.UnsupportedShaderType,
+    }
+}
+
+fn packUvCoords(
+    scratch_alloc: std.mem.Allocator,
+    mesh_inp: *const luca.MeshInput,
+    uv_inp: luca.UVInput,
+    desc: *hip_backend.MeshGpuDesc,
+) !void {
+    const elems_num = mesh_inp.connect.getElemsNum();
+    const n_per_elem = mesh_inp.mesh_type.getNodesNum();
+    switch (uv_inp) {
+        .nodal => |arr| {
+            desc.uv_mode = hip_c.RILEY_HIP_UV_PER_NODE;
+            desc.uv_coords = arr.slice;
+        },
+        .elemental => |arr| {
+            const packed_uvs = try scratch_alloc.alloc(F, elems_num * n_per_elem * 2);
+            for (0..elems_num) |ee| {
+                for (0..n_per_elem) |nn| {
+                    const dst = (ee * n_per_elem + nn) * 2;
+                    packed_uvs[dst + 0] = arr.get(&.{ ee, nn, 0 });
+                    packed_uvs[dst + 1] = arr.get(&.{ ee, nn, 1 });
+                }
+            }
+            desc.uv_mode = hip_c.RILEY_HIP_UV_PER_ELEM_NODE;
+            desc.uv_coords = packed_uvs;
+        },
+        .indexed => |indexed| {
+            const packed_uvs = try scratch_alloc.alloc(F, elems_num * n_per_elem * 2);
+            for (0..elems_num) |ee| {
+                for (0..n_per_elem) |nn| {
+                    const uv_idx = indexed.connect.slice[ee * n_per_elem + nn];
+                    const dst = (ee * n_per_elem + nn) * 2;
+                    packed_uvs[dst + 0] = indexed.values.get(&.{ uv_idx, 0 });
+                    packed_uvs[dst + 1] = indexed.values.get(&.{ uv_idx, 1 });
+                }
+            }
+            desc.uv_mode = hip_c.RILEY_HIP_UV_PER_ELEM_NODE;
+            desc.uv_coords = packed_uvs;
+        },
     }
 }
 
@@ -461,6 +858,7 @@ fn applyFuncDesc(
     is_rgb: bool,
     desc: *hip_backend.MeshGpuDesc,
 ) !void {
+    const norm_params = luca.shaderfunc.normFuncShaderParams(func_inp.builtin, func_inp.params);
     desc.coord_mode = switch (func_inp.coord_mode) {
         .uv => hip_c.RILEY_HIP_COORD_UV,
         .para => hip_c.RILEY_HIP_COORD_PARA,
@@ -468,77 +866,112 @@ fn applyFuncDesc(
         .world_deformed => hip_c.RILEY_HIP_COORD_WORLD_DEF,
     };
     if (func_inp.uvs) |uv_inp| {
-        desc.uv_coords = switch (uv_inp) {
-            .nodal => |arr| arr.slice,
-            else => return error.UnsupportedUVLayout,
-        };
+        try packUvCoords(scratch_alloc, mesh_inp, uv_inp, desc);
     }
-    desc.shader_coord_scale = func_inp.params.coord_scale;
-    desc.shader_coord_offset = func_inp.params.coord_offset;
+    desc.shader_channels = if (is_rgb) 3 else 1;
+    desc.shader_coord_scale = norm_params.coord_scale;
+    desc.shader_coord_offset = norm_params.coord_offset;
     desc.shader_output_gain = func_inp.output_gain;
     desc.shader_output_offset = func_inp.output_offset;
 
     switch (func_inp.builtin) {
         .constant => {
             desc.shader_kind = hip_c.RILEY_HIP_SHADER_CONSTANT;
-            desc.shader_const_val = switch (func_inp.params.settings) {
-                .constant => |cp| cp.value,
-                else => 0.5,
-            };
+            const cp = norm_params.settings.constant;
+            desc.shader_const_val = cp.value;
+            desc.shader_extra_params[0] = cp.value_rgb[0];
+            desc.shader_extra_params[1] = cp.value_rgb[1];
+            desc.shader_extra_params[2] = cp.value_rgb[2];
         },
         .linear => {
             desc.shader_kind = hip_c.RILEY_HIP_SHADER_LINEAR;
-            desc.shader_linear_coeffs = switch (func_inp.params.settings) {
-                .linear => |lp| lp.coeffs,
-                else => .{ 0.5, 0.25, 0.2 },
-            };
+            const lp = norm_params.settings.linear;
+            desc.shader_linear_coeffs = lp.coeffs;
+            for (0..3) |ch| {
+                for (0..3) |kk| {
+                    desc.shader_extra_params[ch * 3 + kk] = lp.coeffs_rgb[ch][kk];
+                }
+            }
+        },
+        .quadratic => {
+            desc.shader_kind = hip_c.RILEY_HIP_SHADER_QUADRATIC;
+            const qp = norm_params.settings.quadratic;
+            if (is_rgb) {
+                for (0..3) |ch| {
+                    for (0..6) |kk| {
+                        desc.shader_extra_params[ch * 6 + kk] = qp.coeffs_rgb[ch][kk];
+                    }
+                }
+            } else {
+                for (0..6) |kk| {
+                    desc.shader_extra_params[kk] = qp.coeffs[kk];
+                }
+            }
+        },
+        .sinusoidal, .sinusoidal_approx => {
+            desc.shader_kind = hip_c.RILEY_HIP_SHADER_SINUSOIDAL;
+            const sp = if (func_inp.builtin == .sinusoidal)
+                norm_params.settings.sinusoidal
+            else
+                norm_params.settings.sinusoidal_approx;
+            if (is_rgb) {
+                desc.shader_extra_params[0] = sp.wave_num_rgb[0];
+                desc.shader_extra_params[1] = sp.wave_num_rgb[1];
+                desc.shader_extra_params[2] = sp.wave_num_rgb[2];
+                desc.shader_extra_params[3] = sp.bias_rgb[0];
+                desc.shader_extra_params[4] = sp.bias_rgb[1];
+                desc.shader_extra_params[5] = sp.bias_rgb[2];
+                desc.shader_extra_params[6] = sp.amplitudes_rgb[0];
+                desc.shader_extra_params[7] = sp.amplitudes_rgb[1];
+                desc.shader_extra_params[8] = sp.amplitudes_rgb[2];
+            } else {
+                desc.shader_extra_params[0] = sp.wave_num_scalar[0];
+                desc.shader_extra_params[1] = sp.wave_num_scalar[1];
+                desc.shader_extra_params[2] = sp.bias;
+                desc.shader_extra_params[3] = sp.amplitudes[0];
+                desc.shader_extra_params[4] = sp.amplitudes[1];
+            }
         },
         .checker => {
+            const cp = norm_params.settings.checker;
             if (is_rgb) {
                 desc.shader_kind = hip_c.RILEY_HIP_SHADER_CHECKER_RGB;
-                desc.shader_channels = 3;
-                const rgb_lvls = switch (func_inp.params.settings) {
-                    .checker => |cp| cp.levels_rgb,
-                    else => [2][3]F{ .{ 0.0, 0.0, 0.0 }, .{ 1.0, 1.0, 1.0 } },
-                };
-                desc.shader_extra_params = .{
-                    rgb_lvls[0][0], rgb_lvls[0][1], rgb_lvls[0][2],
-                    rgb_lvls[1][0], rgb_lvls[1][1], rgb_lvls[1][2],
-                };
+                desc.shader_extra_params[0] = cp.levels_rgb[0][0];
+                desc.shader_extra_params[1] = cp.levels_rgb[0][1];
+                desc.shader_extra_params[2] = cp.levels_rgb[0][2];
+                desc.shader_extra_params[3] = cp.levels_rgb[1][0];
+                desc.shader_extra_params[4] = cp.levels_rgb[1][1];
+                desc.shader_extra_params[5] = cp.levels_rgb[1][2];
             } else {
                 desc.shader_kind = hip_c.RILEY_HIP_SHADER_CHECKER;
-                const levels = switch (func_inp.params.settings) {
-                    .checker => |cp| cp.levels,
-                    else => [2]F{ 0.0, 1.0 },
-                };
-                desc.shader_linear_coeffs = .{ levels[0], levels[1], 0.0 };
+                desc.shader_linear_coeffs = .{ cp.levels[0], cp.levels[1], 0.0 };
             }
+        },
+        .checker_smooth => {
+            desc.shader_kind = hip_c.RILEY_HIP_SHADER_CHECKER_SMOOTH;
+            const csp = norm_params.settings.checker_smooth;
+            desc.shader_extra_params[0] = csp.frequency;
         },
         .eggbox => {
             desc.shader_kind = hip_c.RILEY_HIP_SHADER_EGBOX;
-            const ep = switch (func_inp.params.settings) {
-                .eggbox => |e| e,
-                else => luca.shaderfunc.EggboxParams{},
-            };
-            desc.shader_extra_params = .{
-                ep.pitch[0],
-                ep.pitch[1],
-                ep.phase[0],
-                ep.phase[1],
-                ep.mean,
-                ep.contrast,
-            };
+            const ep = norm_params.settings.eggbox;
+            desc.shader_extra_params[0] = ep.pitch[0];
+            desc.shader_extra_params[1] = ep.pitch[1];
+            desc.shader_extra_params[2] = ep.phase[0];
+            desc.shader_extra_params[3] = ep.phase[1];
+            desc.shader_extra_params[4] = ep.mean;
+            desc.shader_extra_params[5] = ep.contrast;
         },
         .lambertian_normal_z => {
             desc.shader_kind = hip_c.RILEY_HIP_SHADER_LAMBERTIAN;
-            const lp = switch (func_inp.params.settings) {
-                .lambertian_normal_z => |l| l,
-                else => luca.shaderfunc.LambertianParams{},
-            };
+            const lp = norm_params.settings.lambertian_normal_z;
             desc.shader_linear_coeffs = .{ lp.coeffs[0], lp.coeffs[1], 0.0 };
+            for (0..3) |ch| {
+                desc.shader_extra_params[ch * 2 + 0] = lp.coeffs_rgb[ch][0];
+                desc.shader_extra_params[ch * 2 + 1] = lp.coeffs_rgb[ch][1];
+            }
             try prepareProjectedNormals(scratch_alloc, cam_prep, mesh_inp, disp_frame, desc);
         },
-        else => return error.UnsupportedShaderBuiltin,
     }
 }
 
@@ -667,10 +1100,72 @@ fn prepareProjectedNormals(
     desc.normals_xyz = packed_nrms;
 }
 
+fn encodeTexSamp(cfg: luca.TexSampConfig) u32 {
+    const base: u32 = switch (cfg.sample) {
+        .nearest => hip_c.RILEY_HIP_TEX_SAMP_NEAREST,
+        .linear => hip_c.RILEY_HIP_TEX_SAMP_LINEAR,
+        .cubic_catmull_rom => hip_c.RILEY_HIP_TEX_SAMP_CATMULL_ROM,
+        .cubic_mitchell_netravali => hip_c.RILEY_HIP_TEX_SAMP_MITCHELL_NETRAVALI,
+        .cubic_bspline => hip_c.RILEY_HIP_TEX_SAMP_CUBIC_BSPLINE,
+        .lanczos2 => hip_c.RILEY_HIP_TEX_SAMP_LANCZOS2,
+        .lanczos3 => hip_c.RILEY_HIP_TEX_SAMP_LANCZOS3,
+        .quintic_bspline => hip_c.RILEY_HIP_TEX_SAMP_QUINTIC_BSPLINE,
+    };
+    const lut_bit: u32 = if (cfg.mode == .lut_lerp) hip_c.RILEY_HIP_TEX_LUT_LERP_BIT else 0;
+    return base | lut_bit;
+}
+
+fn applySpeckleDesc(
+    scratch_alloc: std.mem.Allocator,
+    mesh_inp: *const luca.MeshInput,
+    sp_inp: luca.SpeckleInput,
+    desc: *hip_backend.MeshGpuDesc,
+) !void {
+    const grid = try luca.speckleparams.resolveForMesh(
+        sp_inp.params,
+        mesh_inp.mesh_type,
+        &mesh_inp.coords,
+        &mesh_inp.connect,
+        sp_inp.uvs,
+    );
+    const resolved_cfg = try grid.resolve();
+    const nb_count: u32 = switch (resolved_cfg.neighborhood() orelse .nine) {
+        .one => 1,
+        .four => 4,
+        .nine => 9,
+    };
+
+    desc.shader_kind = hip_c.RILEY_HIP_SHADER_SPECKLE;
+    desc.shader_channels = 1;
+    try packUvCoords(scratch_alloc, mesh_inp, sp_inp.uvs, desc);
+    desc.shader_output_gain = sp_inp.output_gain;
+    desc.shader_output_offset = sp_inp.output_offset;
+
+    desc.shader_extra_params[0] = @floatFromInt(switch (grid.pattern) {
+        .disk => @as(u32, 0),
+        .gaussian => @as(u32, 1),
+        .perlin => @as(u32, 2),
+    });
+    desc.shader_extra_params[2] = grid.cells_per_uv[0];
+    desc.shader_extra_params[3] = grid.cells_per_uv[1];
+    desc.shader_extra_params[4] = grid.occupancy;
+    desc.shader_extra_params[5] = grid.radius_mean;
+    desc.shader_extra_params[6] = grid.radius_jitter;
+    desc.shader_extra_params[7] = grid.edge_softness;
+    desc.shader_extra_params[8] = grid.perlin_coverage_threshold;
+    desc.shader_extra_params[9] = grid.perlin_coverage_transition_width;
+    desc.shader_extra_params[10] = grid.foreground;
+    desc.shader_extra_params[11] = grid.background;
+    desc.shader_extra_params[12] = @floatFromInt(nb_count);
+    desc.shader_extra_params[13] = @floatFromInt(grid.seed & 0xffff);
+    desc.shader_extra_params[14] = @floatFromInt(grid.seed >> 16);
+}
+
 fn applyTexDesc(
     comptime T: type,
     comptime CHANS: usize,
     scratch_alloc: std.mem.Allocator,
+    mesh_inp: *const luca.MeshInput,
     tex_inp: luca.TexInput(luca.TexDataFix(T, CHANS)),
     desc: *hip_backend.MeshGpuDesc,
 ) !void {
@@ -694,19 +1189,12 @@ fn applyTexDesc(
 
     desc.shader_kind = hip_c.RILEY_HIP_SHADER_TEXTURE;
     desc.shader_channels = @intCast(CHANS);
-    desc.uv_coords = switch (tex_inp.uvs) {
-        .nodal => |arr| arr.slice,
-        else => return error.UnsupportedUVLayout,
-    };
+    try packUvCoords(scratch_alloc, mesh_inp, tex_inp.uvs, desc);
     desc.tex_data = tex_f;
     desc.tex_rows = @intCast(tex_inp.tex.rows_num);
     desc.tex_cols = @intCast(tex_inp.tex.cols_num);
     desc.tex_chans = @intCast(CHANS);
-    desc.tex_samp = if (tex_inp.samp_cfg.sample == .cubic_catmull_rom and
-        tex_inp.samp_cfg.mode == .lut_lerp)
-        3
-    else
-        @intFromEnum(tex_inp.samp_cfg.sample);
+    desc.tex_samp = encodeTexSamp(tex_inp.samp_cfg);
     desc.shader_scale_mul = factors.mul;
     desc.shader_scale_add = factors.add;
     desc.shader_output_gain = tex_inp.output_gain;
