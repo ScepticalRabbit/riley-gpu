@@ -1,0 +1,69 @@
+[project]
+name = "Riley GPU"
+summary = "Zig-bound AMD ROCm/HIP GPU port of the Riley higher-order finite element rasteriser for scientific camera simulation and digital image correlation uncertainty quantification (DIC UQ)."
+docs = ["README.md"]
+
+[workflow]
+note = "Default to Stage 1. Never advance stages without explicit user direction; passing tests, completing a feature, or finishing a plan does not authorise advancing stages or modifying sibling repositories."
+
+[[workflow.stages]]
+name = "Stage 1 — Zig & HIP development (default)"
+summary = "Develop and refactor the Zig API/marshalling layer (`src/rileygpu/zig/`) and HIP C++17 pipeline (`src/rileygpu/hip/`). Run formatting and the analytic verification + basic GPU suites in default `f64`."
+commands = [
+    "zig fmt --check .",
+    "zig build test-verif-basic",
+]
+
+[[workflow.stages]]
+name = "Stage 2 — Consolidation and full CPU parity"
+summary = "Enter only on explicit user request for full verification or consolidation; run full GPU parity against CPU Riley gold and demo outputs, plus `f32` verification."
+commands = [
+    "zig build test-full -Doptimize=ReleaseSafe",
+    "zig build test-demos -Doptimize=ReleaseSafe",
+    "zig build test-verif-basic -Dprecision=f32",
+]
+
+[[commands]]
+title = "Demos & targeted suites"
+commands = [
+    "zig build test-verif",
+    "zig build test-basic",
+    "zig build demo00-quickstart-gpu",
+    "zig build demo01-nodal-elem-gpu -Doptimize=ReleaseFast",
+    "zig build run-all-demos -Doptimize=ReleaseFast",
+]
+
+[[rules]]
+id = "RILEYGPU-001"
+priority = "mandatory"
+instruction = "Maintain Riley's 1e-4 px subpixel rendering accuracy target for DIC uncertainty quantification; preserve subsample-level distortion before pixel integration and higher-order element reconstruction (`tri3`, `tri3opt`, `tri6`, `quad4`, `quad8`, `quad9`) rather than replacing them with lower-order approximations."
+compact = "Maintain 1e-4 px subpixel DIC UQ accuracy; keep subsample distortion before pixel integration and higher-order reconstruction."
+
+[[rules]]
+id = "RILEYGPU-002"
+priority = "mandatory"
+instruction = "Mirror `riley-raster`'s Zig API, module layout, and naming conventions; import shared rendering primitives via `@import(\"luca\")` and maths via `luca.lagomath`. Treat `../riley-raster` as a read-only CPU reference for gold/demo parity and do not modify sibling repositories without explicit scope approval."
+compact = "Mirror `riley-raster` API/naming; import shared primitives via `luca`/`lagomath`; treat `../riley-raster` as read-only reference."
+
+[[rules]]
+id = "RILEYGPU-003"
+priority = "mandatory"
+instruction = "Preserve subsystem boundaries: keep the public Zig facade in `src/rileygpu/zig/rileygpu.zig`, boundary validation in `src/rileygpu/zig/validateinput.zig`, C-ABI marshalling in `src/rileygpu/zig/hip_backend.zig` (`b.addTranslateC` on `riley_hip.h`), and HIP C++17 kernels in `src/rileygpu/hip/`."
+compact = "Preserve boundaries across `rileygpu.zig` facade, `validateinput.zig`, `hip_backend.zig` (`riley_hip.h`), and `src/rileygpu/hip/`."
+
+[[rules]]
+id = "RILEYGPU-004"
+priority = "mandatory"
+instruction = "Riley GPU is a run-and-done simulation tool; work within Riley's documented input and numerical assumptions without adding defensive complexity for arbitrary out-of-contract pathologies."
+compact = "Work within Riley's run-and-done input/numerical assumptions; no complexity for out-of-contract pathologies."
+
+[[rules]]
+id = "RILEYGPU-005"
+priority = "recommended"
+instruction = "Verify GPU parity against CPU Riley gold references (`test-full`, `test-demos`) and check both `f64` and `f32` precision modes when modifying geometry, distortion, shading, or rasterisation kernels."
+
+[[exceptions]]
+rule_id = "HIP-003"
+action = "replace"
+reason = "Riley GPU is a dedicated AMD ROCm/HIP port of riley-raster rather than a dual CPU/GPU backend; CPU-only builds are not required."
+replacement = "Isolate HIP/C++17 device headers and C ABI shims cleanly in `src/rileygpu/hip/` behind `riley_hip.h` and `src/rileygpu/zig/hip_backend.zig`."
