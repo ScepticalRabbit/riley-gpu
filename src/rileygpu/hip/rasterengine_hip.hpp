@@ -263,10 +263,13 @@ template <typename T>
 __device__ __forceinline__ void shade_subpixel(
     const luca_gpu::CameraDeviceParams<T> &camera,
     const MeshDeviceView<T> *meshes,
-    const ElemBoundsDevice<T> *const *mesh_bounds,
+    const uint32_t active_meshes_num,
+    const ElemRasterBounds<T> *const *mesh_raster_bounds,
+    const ElemBinBounds *const *mesh_bin_bounds,
     const TileElemRef *tile_elem_refs,
     const uint32_t list_start,
     const uint32_t list_end,
+    const bool direct_mode,
     const T obs_x,
     const T obs_y,
     const uint32_t out_chans,
@@ -297,13 +300,12 @@ __device__ __forceinline__ void shade_subpixel(
     T best_xi = static_cast<T>(0.0);
     T best_eta = static_cast<T>(0.0);
 
-    for (uint32_t ref_idx = list_start; valid_ray && ref_idx < list_end; ++ref_idx) {
-        const TileElemRef ref = tile_elem_refs[ref_idx];
-        const ElemBoundsDevice<T> box = mesh_bounds[ref.mesh_idx][ref.elem_idx];
+    auto test_candidate = [&](const uint32_t mesh_idx, const uint32_t elem_idx) {
+        const ElemRasterBounds<T> box = mesh_raster_bounds[mesh_idx][elem_idx];
         if (sub_x < box.x_min_f || sub_x > box.x_max_f ||
             sub_y < box.y_min_f || sub_y > box.y_max_f)
         {
-            continue;
+            return;
         }
 
         T cand_weights[9];
@@ -313,12 +315,12 @@ __device__ __forceinline__ void shade_subpixel(
 
         const bool use_multiroot =
             (camera.solver_mode != RILEY_HIP_SOLVER_SINGLEROOT) &&
-            (box.root_class != 0);
+            (mesh_bin_bounds[mesh_idx][elem_idx].root_class != 0);
 
         if (!solve_elem_hit<T>(
                 camera,
-                meshes[ref.mesh_idx],
-                ref.elem_idx,
+                meshes[mesh_idx],
+                elem_idx,
                 use_multiroot,
                 sub_x,
                 sub_y,
@@ -329,31 +331,47 @@ __device__ __forceinline__ void shade_subpixel(
                 cand_xi,
                 cand_eta))
         {
-            continue;
+            return;
         }
 
         if (has_hit) {
             if (cand_inv_z + depth_tol < best_inv_z) {
-                continue;
+                return;
             }
             if (best_inv_z + depth_tol >= cand_inv_z) {
-                if (ref.mesh_idx < best_mesh_idx ||
-                    (ref.mesh_idx == best_mesh_idx && ref.elem_idx < best_elem_idx))
+                if (mesh_idx < best_mesh_idx ||
+                    (mesh_idx == best_mesh_idx && elem_idx < best_elem_idx))
                 {
-                    continue;
+                    return;
                 }
             }
         }
 
         has_hit = true;
         best_inv_z = cand_inv_z;
-        best_mesh_idx = ref.mesh_idx;
-        best_elem_idx = ref.elem_idx;
+        best_mesh_idx = mesh_idx;
+        best_elem_idx = elem_idx;
         best_xi = cand_xi;
         best_eta = cand_eta;
-        const uint32_t n_nodes = meshes[ref.mesh_idx].nodes_per_elem;
+        const uint32_t n_nodes = meshes[mesh_idx].nodes_per_elem;
         for (uint32_t nn = 0; nn < n_nodes; ++nn) {
             best_weights[nn] = cand_weights[nn];
+        }
+    };
+
+    if (valid_ray) {
+        if (direct_mode) {
+            for (uint32_t mm = 0; mm < active_meshes_num; ++mm) {
+                const uint32_t elems_num = meshes[mm].elems_num;
+                for (uint32_t ee = 0; ee < elems_num; ++ee) {
+                    test_candidate(mm, ee);
+                }
+            }
+        } else {
+            for (uint32_t ref_idx = list_start; ref_idx < list_end; ++ref_idx) {
+                const TileElemRef ref = tile_elem_refs[ref_idx];
+                test_candidate(ref.mesh_idx, ref.elem_idx);
+            }
         }
     }
 
@@ -375,21 +393,317 @@ __device__ __forceinline__ void shade_subpixel(
     }
 }
 
+constexpr int FAST_SHADER_NODAL = 0;
+constexpr int FAST_SHADER_TEXTURE = 1;
+
+// Zero-spill fused fast-path kernel for single-mesh, single-channel, no-distortion,
+// single-root scenes (nodal grey or 1-channel texture).
+template <typename T, int MESH_N, int FAST_SHADER>
+__global__ __launch_bounds__(256) void raster_tiles_fast_kernel(
+    const uint32_t tiles_x,
+    const MeshDeviceView<T> *mesh_ptr,
+    const ElemRasterBounds<T> *raster_bounds,
+    const uint32_t *tile_offsets,
+    const TileElemRef *tile_elem_refs,
+    const uint32_t tile_refs_cap,
+    T *image_out
+) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
+    const MeshDeviceView<T> &mesh = *mesh_ptr;
+    const uint32_t tile_x = blockIdx.x;
+    const uint32_t tile_y = blockIdx.y;
+    const bool direct_mode = (tile_offsets == nullptr);
+
+    uint32_t list_start = 0u;
+    uint32_t list_end = mesh.elems_num;
+    if (!direct_mode) {
+        const uint32_t tile_id = tile_y * tiles_x + tile_x;
+        list_start = tile_offsets[tile_id];
+        list_end = tile_offsets[tile_id + 1];
+        if (list_end > tile_refs_cap) {
+            list_end = tile_refs_cap;
+        }
+    }
+
+    const uint32_t px_w = camera.pixels_num_x;
+    const uint32_t px_h = camera.pixels_num_y;
+    const uint32_t tile_sz = camera.tile_size;
+    const uint32_t sub_samp = camera.sub_sample;
+    const T sub_step = static_cast<T>(1.0) / static_cast<T>(sub_samp);
+    const T half = static_cast<T>(0.5);
+    const T inv_sub_total =
+        static_cast<T>(1.0) / static_cast<T>(sub_samp * sub_samp);
+    const T depth_tol = TolParams<T>::DEPTH_BUFF_INV_Z_CMP;
+    const T x_off = camera.principal_point_x;
+    const T y_off = camera.principal_point_y;
+    const bool use_hull =
+        (MESH_N > 3) &&
+        (camera.hull_mode == RILEY_HIP_HULL_BIN_AND_PRE_NEWTON) &&
+        (mesh.sr_hulls != nullptr);
+    const bool want_hull_seed = (camera.oneroot_seed_mode == RILEY_HIP_SEED_HULL);
+    const T *coords_proj = mesh.coords_proj_xyz;
+    const uint32_t *connect = mesh.connect;
+
+    for (uint32_t local_y = threadIdx.y; local_y < tile_sz; local_y += blockDim.y) {
+        const uint32_t py = tile_y * tile_sz + local_y;
+        if (py >= px_h) {
+            continue;
+        }
+        for (uint32_t local_x = threadIdx.x; local_x < tile_sz; local_x += blockDim.x) {
+            const uint32_t px = tile_x * tile_sz + local_x;
+            if (px >= px_w) {
+                continue;
+            }
+
+            const size_t pixel_idx =
+                static_cast<size_t>(py) * static_cast<size_t>(px_w) +
+                static_cast<size_t>(px);
+
+            if (list_start >= list_end) {
+                image_out[pixel_idx] = camera.background_value;
+                continue;
+            }
+
+            T pixel_accum = static_cast<T>(0.0);
+
+            for (uint32_t sy = 0; sy < sub_samp; ++sy) {
+                const T sub_y = static_cast<T>(py) + (static_cast<T>(sy) + half) * sub_step;
+                for (uint32_t sx = 0; sx < sub_samp; ++sx) {
+                    const T sub_x = static_cast<T>(px) + (static_cast<T>(sx) + half) * sub_step;
+
+                    bool has_hit = false;
+                    T best_inv_z = static_cast<T>(0.0);
+                    uint32_t best_elem_idx = 0u;
+                    T best_xi = static_cast<T>(0.0);
+                    T best_eta = static_cast<T>(0.0);
+                    T best_weights[MESH_N];
+
+                    for (uint32_t iter = list_start; iter < list_end; ++iter) {
+                        const uint32_t elem_idx =
+                            direct_mode ? iter : tile_elem_refs[iter].elem_idx;
+                        const ElemRasterBounds<T> box = raster_bounds[elem_idx];
+                        if (sub_x < box.x_min_f || sub_x > box.x_max_f ||
+                            sub_y < box.y_min_f || sub_y > box.y_max_f)
+                        {
+                            continue;
+                        }
+
+                        T cand_weights[MESH_N];
+                        T cand_inv_z = static_cast<T>(0.0);
+                        T cand_xi = static_cast<T>(0.0);
+                        T cand_eta = static_cast<T>(0.0);
+                        bool hit = false;
+
+                        if constexpr (MESH_N == 3) {
+                            if (mesh.tri3opt_pre != nullptr) {
+                                hit = solve_tri3opt_precalc<T>(
+                                    mesh.tri3opt_pre[elem_idx],
+                                    sub_x,
+                                    sub_y,
+                                    cand_weights,
+                                    cand_inv_z,
+                                    cand_xi,
+                                    cand_eta
+                                );
+                            } else {
+                                const uint32_t *en = connect + static_cast<size_t>(elem_idx) * 3;
+                                T nx[3], ny[3], nz[3];
+                                #pragma unroll
+                                for (int nn = 0; nn < 3; ++nn) {
+                                    const size_t base = static_cast<size_t>(en[nn]) * 3;
+                                    nx[nn] = coords_proj[base + 0];
+                                    ny[nn] = coords_proj[base + 1];
+                                    nz[nn] = coords_proj[base + 2];
+                                }
+                                hit = solve_tri3_hyperb<T>(
+                                    nx, ny, nz, sub_x, sub_y,
+                                    cand_weights, cand_inv_z, cand_xi, cand_eta
+                                );
+                            }
+                        } else {
+                            T seed_xi = (MESH_N == 6)
+                                ? (static_cast<T>(1.0) / static_cast<T>(3.0))
+                                : static_cast<T>(0.0);
+                            T seed_eta = seed_xi;
+                            if (use_hull) {
+                                if (!test_single_root_hull<T>(
+                                        mesh.sr_hulls[elem_idx],
+                                        camera.oneroot_edge_fun_mode,
+                                        want_hull_seed,
+                                        sub_x,
+                                        sub_y,
+                                        seed_xi,
+                                        seed_eta))
+                                {
+                                    continue;
+                                }
+                            }
+                            const uint32_t *en =
+                                connect + static_cast<size_t>(elem_idx) * MESH_N;
+                            T nx[MESH_N], ny[MESH_N], nz[MESH_N];
+                            #pragma unroll
+                            for (int nn = 0; nn < MESH_N; ++nn) {
+                                const size_t base = static_cast<size_t>(en[nn]) * 3;
+                                nx[nn] = coords_proj[base + 0];
+                                ny[nn] = coords_proj[base + 1];
+                                nz[nn] = coords_proj[base + 2];
+                            }
+                            hit = solve_high_ord_newton<T, MESH_N, RASTER_NEWTON_ITER_MAX>(
+                                nx, ny, nz, sub_x, sub_y, x_off, y_off, seed_xi, seed_eta,
+                                cand_weights, cand_inv_z, cand_xi, cand_eta
+                            );
+                        }
+
+                        if (!hit) {
+                            continue;
+                        }
+
+                        if (has_hit) {
+                            if (cand_inv_z + depth_tol < best_inv_z) {
+                                continue;
+                            }
+                            if (best_inv_z + depth_tol >= cand_inv_z &&
+                                elem_idx < best_elem_idx)
+                            {
+                                continue;
+                            }
+                        }
+
+                        has_hit = true;
+                        best_inv_z = cand_inv_z;
+                        best_elem_idx = elem_idx;
+                        best_xi = cand_xi;
+                        best_eta = cand_eta;
+                        if constexpr (MESH_N > 3) {
+                            #pragma unroll
+                            for (int nn = 0; nn < MESH_N; ++nn) {
+                                best_weights[nn] = cand_weights[nn];
+                            }
+                        }
+                    }
+
+                    if (has_hit) {
+                        const uint32_t *en =
+                            connect + static_cast<size_t>(best_elem_idx) * MESH_N;
+                        T val = static_cast<T>(0.0);
+                        if constexpr (FAST_SHADER == FAST_SHADER_NODAL) {
+                            const T *field = mesh.shader_field;
+                            if constexpr (MESH_N == 3) {
+                                const T w0 = static_cast<T>(1.0) - best_xi - best_eta;
+                                val = w0 * field[en[0]] +
+                                      best_xi * field[en[1]] +
+                                      best_eta * field[en[2]];
+                            } else {
+                                #pragma unroll
+                                for (int nn = 0; nn < MESH_N; ++nn) {
+                                    val = fma(best_weights[nn], field[en[nn]], val);
+                                }
+                            }
+                        } else {
+                            T u_val = best_xi;
+                            T v_val = best_eta;
+                            if (mesh.uv_coords != nullptr) {
+                                T a0 = static_cast<T>(0.0);
+                                T a1 = static_cast<T>(0.0);
+                                if (mesh.uv_mode == RILEY_HIP_UV_PER_ELEM_NODE) {
+                                    const size_t ebase =
+                                        static_cast<size_t>(best_elem_idx) * MESH_N;
+                                    if constexpr (MESH_N == 3) {
+                                        const T pw[3] = {
+                                            static_cast<T>(1.0) - best_xi - best_eta,
+                                            best_xi,
+                                            best_eta
+                                        };
+                                        #pragma unroll
+                                        for (int nn = 0; nn < 3; ++nn) {
+                                            a0 = fma(pw[nn], mesh.uv_coords[(ebase + nn) * 2 + 0], a0);
+                                            a1 = fma(pw[nn], mesh.uv_coords[(ebase + nn) * 2 + 1], a1);
+                                        }
+                                    } else {
+                                        #pragma unroll
+                                        for (int nn = 0; nn < MESH_N; ++nn) {
+                                            a0 = fma(best_weights[nn], mesh.uv_coords[(ebase + nn) * 2 + 0], a0);
+                                            a1 = fma(best_weights[nn], mesh.uv_coords[(ebase + nn) * 2 + 1], a1);
+                                        }
+                                    }
+                                } else {
+                                    if constexpr (MESH_N == 3) {
+                                        const T pw[3] = {
+                                            static_cast<T>(1.0) - best_xi - best_eta,
+                                            best_xi,
+                                            best_eta
+                                        };
+                                        #pragma unroll
+                                        for (int nn = 0; nn < 3; ++nn) {
+                                            const size_t nidx = static_cast<size_t>(en[nn]) * 2;
+                                            a0 = fma(pw[nn], mesh.uv_coords[nidx + 0], a0);
+                                            a1 = fma(pw[nn], mesh.uv_coords[nidx + 1], a1);
+                                        }
+                                    } else {
+                                        #pragma unroll
+                                        for (int nn = 0; nn < MESH_N; ++nn) {
+                                            const size_t nidx = static_cast<size_t>(en[nn]) * 2;
+                                            a0 = fma(best_weights[nn], mesh.uv_coords[nidx + 0], a0);
+                                            a1 = fma(best_weights[nn], mesh.uv_coords[nidx + 1], a1);
+                                        }
+                                    }
+                                }
+                                u_val = a0;
+                                v_val = a1;
+                            }
+                            T sampled_one[1];
+                            luca_gpu::sample_texture_2d<T>(
+                                mesh.tex_data,
+                                mesh.tex_dtype,
+                                mesh.tex_rows,
+                                mesh.tex_cols,
+                                1u,
+                                mesh.tex_samp,
+                                u_val,
+                                v_val,
+                                sampled_one
+                            );
+                            val = sampled_one[0];
+                        }
+                        const T scaled = val * mesh.shader_scale_mul + mesh.shader_scale_add;
+                        pixel_accum += scaled * mesh.shader_output_gain + mesh.shader_output_offset;
+                    } else {
+                        pixel_accum += camera.background_value;
+                    }
+                }
+            }
+
+            image_out[pixel_idx] = pixel_accum * inv_sub_total;
+        }
+    }
+}
+
 template <typename T>
 __global__ void raster_tiles_kernel(
     const uint32_t tiles_x,
     const MeshDeviceView<T> *meshes,
-    const ElemBoundsDevice<T> *const *mesh_bounds,
+    const uint32_t active_meshes_num,
+    const ElemRasterBounds<T> *const *mesh_raster_bounds,
+    const ElemBinBounds *const *mesh_bin_bounds,
     const uint32_t *tile_offsets,
     const TileElemRef *tile_elem_refs,
+    const uint32_t tile_refs_cap,
     T *image_out
 ) {
     const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t tile_x = blockIdx.x;
     const uint32_t tile_y = blockIdx.y;
-    const uint32_t tile_id = tile_y * tiles_x + tile_x;
-    const uint32_t list_start = tile_offsets[tile_id];
-    const uint32_t list_end = tile_offsets[tile_id + 1];
+    const bool direct_mode = (tile_offsets == nullptr);
+    uint32_t list_start = 0u;
+    uint32_t list_end = 0u;
+    if (!direct_mode) {
+        const uint32_t tile_id = tile_y * tiles_x + tile_x;
+        list_start = tile_offsets[tile_id];
+        list_end = tile_offsets[tile_id + 1];
+        if (list_end > tile_refs_cap) {
+            list_end = tile_refs_cap;
+        }
+    }
 
     const size_t plane_stride =
         static_cast<size_t>(camera.pixels_num_x) * static_cast<size_t>(camera.pixels_num_y);
@@ -418,7 +732,7 @@ __global__ void raster_tiles_kernel(
                 static_cast<size_t>(py) * static_cast<size_t>(camera.pixels_num_x) +
                 static_cast<size_t>(px);
 
-            if (list_start == list_end) {
+            if (!direct_mode && list_start >= list_end) {
                 for (uint32_t ch = 0; ch < out_chans; ++ch) {
                     image_out[static_cast<size_t>(ch) * plane_stride + pixel_idx] =
                         camera.background_value;
@@ -439,10 +753,13 @@ __global__ void raster_tiles_kernel(
                     shade_subpixel<T>(
                         camera,
                         meshes,
-                        mesh_bounds,
+                        active_meshes_num,
+                        mesh_raster_bounds,
+                        mesh_bin_bounds,
                         tile_elem_refs,
                         list_start,
                         list_end,
+                        direct_mode,
                         obs_x,
                         obs_y,
                         out_chans,
@@ -469,9 +786,12 @@ __global__ __launch_bounds__(256) void raster_subpx_stripe_kernel(
     const uint32_t stripe_y_offset_px,
     const uint32_t stripe_pad_h_px,
     const MeshDeviceView<T> *meshes,
-    const ElemBoundsDevice<T> *const *mesh_bounds,
+    const uint32_t active_meshes_num,
+    const ElemRasterBounds<T> *const *mesh_raster_bounds,
+    const ElemBinBounds *const *mesh_bin_bounds,
     const uint32_t *tile_offsets,
     const TileElemRef *tile_elem_refs,
+    const uint32_t tile_refs_cap,
     T *subpx_out
 ) {
     const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
@@ -483,11 +803,19 @@ __global__ __launch_bounds__(256) void raster_subpx_stripe_kernel(
     }
 
     const uint32_t global_ppy = stripe_y_offset_px + local_ppy;
-    const uint32_t tile_x = ppx / camera.tile_size;
-    const uint32_t tile_y = global_ppy / camera.tile_size;
-    const uint32_t tile_id = tile_y * tiles_x + tile_x;
-    const uint32_t list_start = tile_offsets[tile_id];
-    const uint32_t list_end = tile_offsets[tile_id + 1];
+    const bool direct_mode = (tile_offsets == nullptr);
+    uint32_t list_start = 0u;
+    uint32_t list_end = 0u;
+    if (!direct_mode) {
+        const uint32_t tile_x = ppx / camera.tile_size;
+        const uint32_t tile_y = global_ppy / camera.tile_size;
+        const uint32_t tile_id = tile_y * tiles_x + tile_x;
+        list_start = tile_offsets[tile_id];
+        list_end = tile_offsets[tile_id + 1];
+        if (list_end > tile_refs_cap) {
+            list_end = tile_refs_cap;
+        }
+    }
 
     const uint32_t sub_samp = camera.sub_sample;
     const size_t subpx_w = static_cast<size_t>(pad_w_px) * sub_samp;
@@ -503,7 +831,7 @@ __global__ __launch_bounds__(256) void raster_subpx_stripe_kernel(
     const T sub_step = static_cast<T>(1.0) / static_cast<T>(sub_samp);
     const T half = static_cast<T>(0.5);
 
-    if (list_start == list_end) {
+    if (!direct_mode && list_start >= list_end) {
         for (uint32_t sy = 0; sy < sub_samp; ++sy) {
             const size_t gy = static_cast<size_t>(local_ppy) * sub_samp + sy;
             for (uint32_t sx = 0; sx < sub_samp; ++sx) {
@@ -529,10 +857,13 @@ __global__ __launch_bounds__(256) void raster_subpx_stripe_kernel(
             shade_subpixel<T>(
                 camera,
                 meshes,
-                mesh_bounds,
+                active_meshes_num,
+                mesh_raster_bounds,
+                mesh_bin_bounds,
                 tile_elem_refs,
                 list_start,
                 list_end,
+                direct_mode,
                 obs_x,
                 obs_y,
                 out_chans,
@@ -723,9 +1054,12 @@ __global__ __launch_bounds__(256) void raster_tile_local_subpx_kernel(
     const uint32_t batch_tile_start,
     const uint32_t tile_pad_px,
     const MeshDeviceView<T> *meshes,
-    const ElemBoundsDevice<T> *const *mesh_bounds,
+    const uint32_t active_meshes_num,
+    const ElemRasterBounds<T> *const *mesh_raster_bounds,
+    const ElemBinBounds *const *mesh_bin_bounds,
     const uint32_t *tile_offsets,
     const TileElemRef *tile_elem_refs,
+    const uint32_t tile_refs_cap,
     T *batch_subpx_out
 ) {
     const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
@@ -765,11 +1099,19 @@ __global__ __launch_bounds__(256) void raster_tile_local_subpx_kernel(
         return;
     }
 
-    const uint32_t pad_tx = global_ppx / camera.tile_size;
-    const uint32_t pad_ty = global_ppy / camera.tile_size;
-    const uint32_t pad_tile_id = pad_ty * pad_tiles_x + pad_tx;
-    const uint32_t list_start = tile_offsets[pad_tile_id];
-    const uint32_t list_end = tile_offsets[pad_tile_id + 1];
+    const bool direct_mode = (tile_offsets == nullptr);
+    uint32_t list_start = 0u;
+    uint32_t list_end = 0u;
+    if (!direct_mode) {
+        const uint32_t pad_tx = global_ppx / camera.tile_size;
+        const uint32_t pad_ty = global_ppy / camera.tile_size;
+        const uint32_t pad_tile_id = pad_ty * pad_tiles_x + pad_tx;
+        list_start = tile_offsets[pad_tile_id];
+        list_end = tile_offsets[pad_tile_id + 1];
+        if (list_end > tile_refs_cap) {
+            list_end = tile_refs_cap;
+        }
+    }
 
     const int32_t halo = static_cast<int32_t>(camera.psf_halo_px);
     const T px_obs = static_cast<T>(static_cast<int32_t>(global_ppx) - halo);
@@ -777,7 +1119,7 @@ __global__ __launch_bounds__(256) void raster_tile_local_subpx_kernel(
     const T sub_step = static_cast<T>(1.0) / static_cast<T>(sub_samp);
     const T half = static_cast<T>(0.5);
 
-    if (list_start == list_end) {
+    if (!direct_mode && list_start >= list_end) {
         for (uint32_t sy = 0; sy < sub_samp; ++sy) {
             const size_t gy = static_cast<size_t>(local_ppy) * sub_samp + sy;
             for (uint32_t sx = 0; sx < sub_samp; ++sx) {
@@ -802,10 +1144,13 @@ __global__ __launch_bounds__(256) void raster_tile_local_subpx_kernel(
             shade_subpixel<T>(
                 camera,
                 meshes,
-                mesh_bounds,
+                active_meshes_num,
+                mesh_raster_bounds,
+                mesh_bin_bounds,
                 tile_elem_refs,
                 list_start,
                 list_end,
+                direct_mode,
                 obs_x,
                 obs_y,
                 out_chans,

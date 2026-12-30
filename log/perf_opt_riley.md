@@ -1,6 +1,6 @@
 # Riley GPU — Performance Analysis & Optimisation Roadmap
 
-**Current Status**: **Tier 1 complete** (`f32` Tier 1 results recorded in `out/perf_opt_t1_f32/`; `zig fmt --check .`, `zig build test-verif-basic -Dprecision=f32`, and `zig build test-full -Dprecision=f32 -Doptimize=ReleaseSafe` passing). **Next up: Tier 2.**
+**Current Status**: **Tier 2 complete** (`f32` Tier 2 results recorded in `out/perf_opt_t2_f32/`; `zig fmt --check .`, `zig build test-verif-basic` and `zig build test-full -Doptimize=ReleaseSafe` passing in both `f32` and `f64`). **Next up: Tier 3.**
 
 **Current Focus**: `bench1_fullraster` (raster engine throughput) and `bench2_geom` (geometry + dense-mesh raster throughput) on **AMD Ryzen 7 8845HS** + **Radeon 780M** (`gfx1103`, RDNA3 APU, 12 CUs, 2 SIMDs/CU, wave32, 2700 MHz max clock, 32 KB L1 / 2 MB L2, shared system memory).
 
@@ -161,98 +161,137 @@ Establish clean, non-distorting measurements for `bench1_fullraster` and `bench2
 - [x] **Make all per-frame `hipMemset` / `hipMemcpy` calls stream-ordered (`*Async` on `stream`)**
   - Switched per-frame `hipMemset`/`hipMemcpy` in `run_scene_raster_frame` and `ensure_cached_*_upload` to `*Async` on `stream`.
 
-### 3.1 Tier 1 Results (`out/perf_opt_t1_f32`, `f32`, `ReleaseFast`, median of 15 runs + 1 warmup)
+### 3.1 Tier 1 Results (`out/perf_opt_t1_f32` vs CPU 8-Thread `~/riley-raster/out/gpu_compare/`, `f32`, `ReleaseFast`, median of 15 runs)
 
-#### Table 1 — GPU vs CPU 1T (`f32`) **Including Host-to-Device (H2D) Transfer** (True E2E)
+> **Reproducibility & Comparison Script**:
+> CPU reference runs (1-thread and 8-thread) are stored in `~/riley-raster/out/gpu_compare/` (`bench1_fullraster_f32_{1t,8t}`, `bench2_geom_f32_{1t,8t}`).
+> Run `python3 scripts/gpu_vs_cpu_stats.py` to regenerate the comparison CSVs in `out/gpu_vs_cpu/` (`bench1_fullraster_f32_vs_cpu8t_{incl,excl}_h2d.csv`, `bench2_geom_f32_vs_cpu8t_{incl,excl}_h2d.csv`) and print the Markdown summary tables (supports `--gpu-dir`, `--cpu-dir`, `--out-dir`, `--precision`, `--cpu-threads`).
+
+#### Table 1 — GPU vs CPU 8T (`f32`) **Including Host-to-Device (H2D) Transfer** (True E2E)
 
 **`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
 
-| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | CPU 1T E2E (ms) | CPU 1T E2E TP (MPx/s) | GPU vs CPU 1T |
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | CPU 8T E2E (ms) | CPU 8T E2E TP (MPx/s) | GPU vs CPU 8T |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `tri3_nodal_grey` | 9.15 | 174.80 | 6.11 | 261.97 | **0.67x** |
-| `tri3_tex8_catmull_direct` | 14.52 | 110.23 | 19.35 | 82.71 | **1.33x** |
-| `tri3_tex8_catmull_lut_lerp` | 11.52 | 138.90 | 33.45 | 47.83 | **2.90x** |
-| `tri6_nodal_grey` | 6.23 | 256.86 | 27.23 | 58.76 | **4.37x** |
-| `tri6_tex8_catmull_direct` | 13.32 | 120.13 | 40.20 | 39.80 | **3.02x** |
-| `tri6_tex8_catmull_lut_lerp` | 13.20 | 121.19 | 50.20 | 31.87 | **3.80x** |
-| `quad4_nodal_grey` | 5.51 | 290.31 | 19.94 | 80.24 | **3.62x** |
-| `quad4_tex8_catmull_direct` | 11.79 | 135.76 | 32.79 | 48.79 | **2.78x** |
-| `quad4_tex8_catmull_lut_lerp` | 10.85 | 147.41 | 42.21 | 37.91 | **3.89x** |
-| `quad8_nodal_grey` | 6.02 | 265.71 | 30.02 | 53.30 | **4.98x** |
-| `quad8_tex8_catmull_direct` | 13.11 | 122.01 | 43.41 | 36.86 | **3.31x** |
-| `quad8_tex8_catmull_lut_lerp` | 12.80 | 124.99 | 53.37 | 29.98 | **4.17x** |
-| `quad9_nodal_grey` | 6.04 | 264.85 | 26.80 | 59.69 | **4.44x** |
-| `quad9_tex8_catmull_direct` | 15.97 | 100.20 | 40.26 | 39.74 | **2.52x** |
-| `quad9_tex8_catmull_lut_lerp` | 13.01 | 122.98 | 49.77 | 32.15 | **3.83x** |
+| `tri3_nodal_grey` | 9.153 | 174.80 | 4.182 | 382.64 | **0.46x** |
+| `tri3_tex8_grey_cubic_catmull_rom_direct` | 14.516 | 110.23 | 5.819 | 274.96 | **0.40x** |
+| `tri3_tex8_grey_cubic_catmull_rom_lut_lerp` | 11.519 | 138.90 | 6.523 | 245.30 | **0.57x** |
+| `tri6_nodal_grey` | 6.229 | 256.86 | 5.516 | 290.09 | **0.89x** |
+| `tri6_tex8_grey_cubic_catmull_rom_direct` | 13.319 | 120.13 | 7.286 | 219.60 | **0.55x** |
+| `tri6_tex8_grey_cubic_catmull_rom_lut_lerp` | 13.203 | 121.19 | 8.920 | 179.38 | **0.68x** |
+| `quad4_nodal_grey` | 5.511 | 290.31 | 6.107 | 261.98 | **1.11x** |
+| `quad4_tex8_grey_cubic_catmull_rom_direct` | 11.785 | 135.76 | 7.950 | 201.26 | **0.67x** |
+| `quad4_tex8_grey_cubic_catmull_rom_lut_lerp` | 10.854 | 147.41 | 9.544 | 167.64 | **0.88x** |
+| `quad8_nodal_grey` | 6.022 | 265.71 | 7.713 | 207.44 | **1.28x** |
+| `quad8_tex8_grey_cubic_catmull_rom_direct` | 13.114 | 122.01 | 9.582 | 166.98 | **0.73x** |
+| `quad8_tex8_grey_cubic_catmull_rom_lut_lerp` | 12.801 | 124.99 | 10.834 | 147.68 | **0.85x** |
+| `quad9_nodal_grey` | 6.041 | 264.85 | 7.077 | 226.07 | **1.17x** |
+| `quad9_tex8_grey_cubic_catmull_rom_direct` | 15.968 | 100.20 | 9.085 | 176.11 | **0.57x** |
+| `quad9_tex8_grey_cubic_catmull_rom_lut_lerp` | 13.010 | 122.98 | 10.480 | 152.67 | **0.81x** |
 
 **`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
 
-| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | GPU Geom TP (MElem/s) | CPU 1T E2E (ms) | CPU 1T E2E TP (MPx/s) | CPU 1T Geom TP (MElem/s) | GPU vs CPU 1T |
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | GPU Geom TP (MElem/s) | CPU 8T E2E (ms) | CPU 8T E2E TP (MPx/s) | CPU 8T Geom TP (MElem/s) | GPU vs CPU 8T |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tri3_nodal_grey` | 25.49 | 62.77 | 3.94 | 33.90 | 47.20 | 2.96 | **1.33x** |
-| `tri6_nodal_grey` | 53.92 | 29.67 | 1.86 | 106.94 | 14.96 | 0.94 | **1.98x** |
-| `quad4_nodal_grey` | 33.03 | 48.44 | 3.02 | 76.13 | 21.02 | 1.31 | **2.30x** |
-| `quad8_nodal_grey` | 52.10 | 30.71 | 1.92 | 119.24 | 13.42 | 0.84 | **2.29x** |
-| `quad9_nodal_grey` | 53.43 | 29.94 | 1.87 | 122.06 | 13.11 | 0.82 | **2.28x** |
+| `tri3_nodal_grey` | 25.491 | 62.77 | 3.94 | 10.597 | 150.99 | 9.47 | **0.42x** |
+| `tri6_nodal_grey` | 53.919 | 29.67 | 1.86 | 23.707 | 67.49 | 4.23 | **0.44x** |
+| `quad4_nodal_grey` | 33.034 | 48.44 | 3.02 | 14.405 | 111.08 | 6.93 | **0.44x** |
+| `quad8_nodal_grey` | 52.099 | 30.71 | 1.92 | 22.594 | 70.82 | 4.42 | **0.43x** |
+| `quad9_nodal_grey` | 53.435 | 29.94 | 1.87 | 23.202 | 68.96 | 4.30 | **0.43x** |
 
-#### Table 2 — GPU vs CPU 1T (`f32`) **Excluding Host-to-Device (H2D) Transfer**
+#### Table 2 — GPU vs CPU 8T (`f32`) **Excluding Host-to-Device (H2D) Transfer**
 
 Note: `Excl Init H2D` subtracts one-time `GPU Setup H2D` (CSV column `E2E Excl Init H2D`); `Excl All H2D` subtracts both `GPU Setup H2D` and `GPU Frame H2D` (which includes first-frame `hipMalloc` for `d_sr_hulls` on `bench2_geom` and one-time texture upload on `bench1_fullraster`).
 
 **`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
 
-| Case | Excl Init H2D (ms) | Excl Init H2D TP (MPx/s) | Excl All H2D (ms) | Excl All H2D TP (MPx/s) | CPU 1T E2E (ms) | vs CPU (Excl Init H2D) | vs CPU (Excl All H2D) |
+| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | CPU 8T E2E (ms) | vs CPU 8T (Excl Init) | vs CPU 8T (Excl All H2D) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tri3_nodal_grey` | 9.07 | 176.48 | 9.07 | 176.46 | 6.11 | **0.67x** | **0.67x** |
-| `tri3_tex8_catmull_direct` | 14.43 | 110.92 | 13.93 | 114.85 | 19.35 | **1.34x** | **1.39x** |
-| `tri3_tex8_catmull_lut_lerp` | 11.46 | 139.63 | 10.93 | 146.44 | 33.45 | **2.92x** | **3.06x** |
-| `tri6_nodal_grey` | 6.14 | 260.61 | 6.13 | 260.82 | 27.23 | **4.44x** | **4.44x** |
-| `tri6_tex8_catmull_direct` | 13.23 | 120.92 | 12.73 | 125.67 | 40.20 | **3.04x** | **3.16x** |
-| `tri6_tex8_catmull_lut_lerp` | 13.13 | 121.86 | 12.65 | 126.53 | 50.20 | **3.82x** | **3.97x** |
-| `quad4_nodal_grey` | 5.45 | 293.69 | 5.42 | 295.40 | 19.94 | **3.66x** | **3.68x** |
-| `quad4_tex8_catmull_direct` | 11.70 | 136.79 | 11.22 | 142.60 | 32.79 | **2.80x** | **2.92x** |
-| `quad4_tex8_catmull_lut_lerp` | 10.77 | 148.63 | 10.28 | 155.62 | 42.21 | **3.92x** | **4.11x** |
-| `quad8_nodal_grey` | 5.94 | 269.45 | 5.93 | 269.93 | 30.02 | **5.06x** | **5.06x** |
-| `quad8_tex8_catmull_direct` | 13.07 | 122.40 | 12.55 | 127.54 | 43.41 | **3.32x** | **3.46x** |
-| `quad8_tex8_catmull_lut_lerp` | 12.74 | 125.58 | 12.24 | 130.74 | 53.37 | **4.19x** | **4.36x** |
-| `quad9_nodal_grey` | 5.95 | 268.81 | 5.95 | 269.00 | 26.80 | **4.50x** | **4.51x** |
-| `quad9_tex8_catmull_direct` | 15.88 | 100.76 | 15.39 | 103.97 | 40.26 | **2.54x** | **2.62x** |
-| `quad9_tex8_catmull_lut_lerp` | 12.92 | 123.84 | 12.41 | 128.88 | 49.77 | **3.85x** | **4.01x** |
+| `tri3_nodal_grey` | 9.066 | 176.48 | 9.067 | 176.46 | 4.182 | **0.46x** | **0.46x** |
+| `tri3_tex8_grey_cubic_catmull_rom_direct` | 14.425 | 110.92 | 13.931 | 114.85 | 5.819 | **0.40x** | **0.42x** |
+| `tri3_tex8_grey_cubic_catmull_rom_lut_lerp` | 11.459 | 139.63 | 10.926 | 146.44 | 6.523 | **0.57x** | **0.60x** |
+| `tri6_nodal_grey` | 6.139 | 260.61 | 6.135 | 260.82 | 5.516 | **0.90x** | **0.90x** |
+| `tri6_tex8_grey_cubic_catmull_rom_direct` | 13.232 | 120.92 | 12.732 | 125.67 | 7.286 | **0.55x** | **0.57x** |
+| `tri6_tex8_grey_cubic_catmull_rom_lut_lerp` | 13.130 | 121.86 | 12.646 | 126.53 | 8.920 | **0.68x** | **0.71x** |
+| `quad4_nodal_grey` | 5.448 | 293.69 | 5.416 | 295.40 | 6.107 | **1.12x** | **1.13x** |
+| `quad4_tex8_grey_cubic_catmull_rom_direct` | 11.697 | 136.79 | 11.220 | 142.60 | 7.950 | **0.68x** | **0.71x** |
+| `quad4_tex8_grey_cubic_catmull_rom_lut_lerp` | 10.765 | 148.63 | 10.282 | 155.62 | 9.544 | **0.89x** | **0.93x** |
+| `quad8_nodal_grey` | 5.938 | 269.45 | 5.927 | 269.93 | 7.713 | **1.30x** | **1.30x** |
+| `quad8_tex8_grey_cubic_catmull_rom_direct` | 13.072 | 122.40 | 12.545 | 127.54 | 9.582 | **0.73x** | **0.76x** |
+| `quad8_tex8_grey_cubic_catmull_rom_lut_lerp` | 12.741 | 125.58 | 12.238 | 130.74 | 10.834 | **0.85x** | **0.89x** |
+| `quad9_nodal_grey` | 5.952 | 268.81 | 5.948 | 269.00 | 7.077 | **1.19x** | **1.19x** |
+| `quad9_tex8_grey_cubic_catmull_rom_direct` | 15.879 | 100.76 | 15.389 | 103.97 | 9.085 | **0.57x** | **0.59x** |
+| `quad9_tex8_grey_cubic_catmull_rom_lut_lerp` | 12.920 | 123.84 | 12.415 | 128.88 | 10.480 | **0.81x** | **0.84x** |
 
 **`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
 
-| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl Init Geom TP (MElem/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | CPU 1T E2E (ms) | vs CPU (Excl Init H2D) | vs CPU (Excl All H2D) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tri3_nodal_grey` | 25.22 | 63.45 | 3.98 | 25.21 | 63.46 | 33.90 | **1.34x** | **1.34x** |
-| `tri6_nodal_grey` | 51.84 | 30.87 | 1.94 | 47.52 | 33.67 | 106.94 | **2.06x** | **2.25x** |
-| `quad4_nodal_grey` | 32.76 | 48.84 | 3.05 | 28.42 | 56.29 | 76.13 | **2.32x** | **2.68x** |
-| `quad8_nodal_grey` | 49.87 | 32.09 | 2.00 | 45.36 | 35.27 | 119.24 | **2.39x** | **2.63x** |
-| `quad9_nodal_grey` | 51.18 | 31.26 | 1.95 | 46.70 | 34.26 | 122.06 | **2.38x** | **2.61x** |
+| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl Init Geom TP (MElem/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | Excl All Geom TP (MElem/s) | CPU 8T E2E (ms) | vs CPU 8T (Excl Init) | vs CPU 8T (Excl All H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 25.218 | 63.45 | 3.98 | 25.212 | 63.46 | 3.98 | 10.597 | **0.42x** | **0.42x** |
+| `tri6_nodal_grey` | 51.838 | 30.87 | 1.94 | 47.519 | 33.67 | 2.11 | 23.707 | **0.46x** | **0.50x** |
+| `quad4_nodal_grey` | 32.757 | 48.84 | 3.05 | 28.424 | 56.29 | 3.51 | 14.405 | **0.44x** | **0.51x** |
+| `quad8_nodal_grey` | 49.866 | 32.09 | 2.00 | 45.361 | 35.27 | 2.20 | 22.594 | **0.45x** | **0.50x** |
+| `quad9_nodal_grey` | 51.181 | 31.26 | 1.95 | 46.702 | 34.26 | 2.14 | 23.202 | **0.45x** | **0.50x** |
 
 ---
 
 ## 4. Tier 2 — Medium-Effort, High-Impact GPU Architecture Wins
 
-- [ ] **Eliminate the 2,032 B/lane scratch spill in `raster_tiles_kernel` (BIGGEST RASTER WIN)**
-  - Follow the style guide's *resolve dispatch early without combinatorial explosion* rule — avoid a 4D template grid. Evaluate two clean designs via A/B benchmark:
-    - **Option A — Small set of fused fast-path kernels**: dispatch at launch time to dedicated zero-spill kernels for the common cases (`tri3`, high-order single-root `N ∈ {4,6,8,9}` with `{nodal, texture}` direct shader, no distortion, no `ShaderPipe`), falling back to the general kernel only when distortion / multi-root / `ShaderPipe` is active.
-    - **Option B — Two-pass Visibility Buffer (Geometry Solve → Shade)**: Pass 1 (`5` tiny solver kernels, zero shader code) writes per-pixel hit `(elem_idx, xi, eta, inv_z)`; Pass 2 (`2–3` tiny shader kernels, zero solver code) shades hits. Eliminates multiplicative kernel combinations; A/B test memory-bandwidth cost vs Option A on both `bench1_fullraster` and `bench2_geom`.
-  - Verify `private_segment_fixed_size == 0` via `llvm-readelf --notes` and measure CU scaling (`cu02` vs `cu12`).
-- [ ] **Split `calc_elem_bounds_kernel` by element family (`tri3` vs high-order single-root vs multi-root)**
-  - Eliminates the **1,792 B/lane scratch spill** in `bench2_geom` geometry prep (`quad8`/`quad9` currently 11 ms).
-- [ ] **Split `ElemBoundsDevice` into hot raster bounds vs cold binning bounds (Data-Oriented Design)**
-  - `raster_tiles_kernel` only reads `{x_min_f, x_max_f, y_min_f, y_max_f}` (32 B in `f64`, 16 B in `f32`); `tile_{x,y}_{min,max}` and `visible` (24 B) are only used in binning. Splitting them cuts raster AABB bandwidth by ~43% on `bench2_geom`.
-- [ ] **On-device GPU prefix sum for tile offsets (self-contained kernel, no external dependency)**
-  - Replace the D2H → CPU scan → H2D stall in `riley_hip.hip` with a small 2-level wave32/block exclusive scan kernel in HIP, keeping `d_tile_refs` pre-sized/grown only when needed.
-- [ ] **Fix large-element tile binning bottleneck (`bench1_fullraster` Geom Time: 1.5–3.6 ms → <0.1 ms)**
-  - In `count_tile_elems_kernel` / `scatter_tile_elems_kernel`, 1 thread currently runs 6,300 serial global `atomicAdd`s for a full-screen element.
-  - Fast-path small element counts (`elems_num <= 64`: skip binning entirely and test tiles directly) and/or tile-parallel binning for large elements (`tile_area > 64`).
-- [ ] **Pinned host memory (`hipHostMalloc`) & APU zero-copy (`hipHostMallocMapped`) A/B test**
-  - Benchmark pinned staging buffers vs zero-copy mapped memory on the Radeon 780M APU (`Memory Properties: APU`) for H2D/D2H transfers.
-- [ ] **A/B test `tri3` precomputed edge equations vs on-the-fly (`bench1_fullraster` vs `bench2_geom`)**
-  - Per the style guide (recompute vs precompute when memory-bound): test routing `tri3` through precomputed edge equations + `1/z` (`Tri3OptPrecalcDevice`) vs compact node-coord recomputation on both `bench1_fullraster` (compute/L1-bound) and `bench2_geom` (100k elems, bandwidth-bound).
-- [ ] **Tile size & wave32 layout sweep (`8×8`, `16×8`, `16×16`, `32×32`)**
-  - Sweep block/tile dimensions separately on `bench1_fullraster` and `bench2_geom` to balance occupancy, tile-list length, and wave32 spatial coherence.
+- [x] **Eliminate the 2,032 B/lane scratch spill in `raster_tiles_kernel` (BIGGEST RASTER WIN)**
+  - Implemented 10 zero-spill fused fast-path kernels (`raster_tiles_fast_kernel<T, MESH_N, FAST_SHADER>`, `MESH_N ∈ {3,4,6,8,9}`, `FAST_SHADER ∈ {NODAL, TEXTURE}`) in `src/rileygpu/hip/rasterengine_hip.hpp` with optimistic single-root dispatch (GPU-side `d_has_multiroot` flag falls back to certified multi-root only when a frame actually contains `FACING_UNCERTAIN` elements, also avoiding eager `d_mr_leaves` allocation when unused).
+  - Verified `private_segment_fixed_size == 0` via `llvm-readelf --notes` across all 10 fast-path kernels (`39–97` VGPRs in `f32`, down from `128 VGPRs + 1,776 B/lane` scratch).
+- [x] **Split `calc_elem_bounds_kernel` by element family (`tri3` vs high-order single-root vs multi-root)**
+  - Added `calc_elem_bounds_tri3_nodistort_kernel` (`41 VGPRs, 0 B scratch`) and `calc_elem_bounds_highord_sr_nodistort_kernel<T, N>` (`0 B scratch` for `N ∈ {4,6,8,9}`), keeping `calc_elem_bounds_kernel` as the distortion/multi-root fallback. Cut `bench2_geom` geometry time by ~2×.
+- [x] **Split `ElemBoundsDevice` into hot raster bounds vs cold binning bounds (Data-Oriented Design)**
+  - Split into `alignas(sizeof(T)*4) ElemRasterBounds<T>` (`16 B` in `f32`, `32 B` in `f64`) and `ElemBinBounds` (`24 B`), cutting raster-stage AABB memory traffic by >50%.
+- [x] **On-device GPU prefix sum for tile offsets (self-contained kernel, no external dependency)**
+  - Added 2-level Blelloch exclusive scan in `src/rileygpu/hip/elemtilebinning_hip.hpp` (`scan_tile_counts_blocks_kernel`, `scan_block_sums_kernel`, `add_block_offsets_kernel`) plus optimistic scatter with async `h_total_refs` overflow retry — eliminating the mid-frame D2H → CPU scan → H2D sync stall (`bench2_geom` binning `2.0 ms → 0.13 ms`).
+- [x] **Fix large-element tile binning bottleneck (`bench1_fullraster` Geom Time: 1.5–3.6 ms → <0.1 ms)**
+  - Added `skip_binning` fast path for `total_active_elems <= 64` (direct element loop, skipping `hipMemsetAsync`, `count_tile_elems_kernel`, prefix sum, and `scatter_tile_elems_kernel`). `bench1_fullraster` geom+binning dropped from `~1.7 ms` to `0.07 ms`.
+- [x] **Pinned host memory (`hipHostMalloc`) & APU zero-copy (`hipHostMallocMapped`) A/B test**
+  - Pinned `h_total_refs` and `h_has_multiroot` with `hipHostMalloc` for async 4-byte readbacks. `hipHostMallocMapped` for `d_image` failed without `hipDeviceMapHost` on `gfx1103` and is unnecessary because `hipMemcpyAsync` D2H is already `0.29 ms` (~22 GB/s), faster than an extra 6.4 MB CPU `memcpy`.
+- [x] **A/B test `tri3` precomputed edge equations vs on-the-fly (`bench1_fullraster` vs `bench2_geom`)**
+  - Confirmed classic compute-vs-bandwidth crossover: `Tri3OptPrecalcDevice` is ~16% faster on `bench1_fullraster` (`0.646 ms` vs `0.768 ms` raster), while on-the-fly `solve_tri3_hyperb` is faster on `bench2_geom` (`9.84 ms` vs `10.57 ms` E2E). Enabled precalc for `TRI3OPT` and small-mesh `TRI3` (`elems_num <= 64`).
+- [x] **Tile size & wave32 layout sweep (`8×8`, `16×8`, `16×16`, `32×32`)**
+  - Swept `t16_16x16` (`FR 4.83 ms / GM 21.00 ms`), `t16_16x8` (`4.60 / 18.84 ms`), `t8_8x8` (`4.53 / 15.62 ms`), and `t32_16x16` (`4.53 / 24.39 ms`). Set `8×8` tiles (`block(8, 8)`) as default for no-PSF frames (**34% faster** on `bench2_geom`, also fastest on `bench1_fullraster`).
+
+### 4.1 Tier 2 Results (`out/perf_opt_t2_f32` vs CPU 8-Thread `~/riley-raster/out/gpu_compare/`, `f32`, `ReleaseFast`, median of 15 runs)
+
+**Summary vs CPU 8T (`f32`)**:
+- **Incl. H2D (True E2E)**: **1.60× geometric mean** (`1.65×` arithmetic mean) across all 20 cases — beating 8-thread CPU on **20/20 cases** (`bench1_fullraster`: **1.75× gmean**, range `1.25×–2.37×`; `bench2_geom`: **1.22× gmean**, range `1.06×–1.50×`).
+- **Excl. All H2D**: **1.76× geometric mean** (`1.81×` arithmetic mean) across all 20 cases (`bench1_fullraster`: **1.92× gmean**, range `1.37×–2.67×`; `bench2_geom`: **1.36× gmean**, range `1.23×–1.62×`).
+
+#### Table 1 — GPU vs CPU 8T (`f32`) **Including Host-to-Device (H2D) Transfer** (True E2E)
+
+**`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
+
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | CPU 8T E2E (ms) | CPU 8T E2E TP (MPx/s) | GPU vs CPU 8T |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 1.846 | 866.64 | 4.182 | 382.64 | **2.26x** |
+| `tri3_tex8_grey_cubic_catmull_rom_direct` | 4.069 | 393.22 | 5.819 | 274.96 | **1.43x** |
+| `tri3_tex8_grey_cubic_catmull_rom_lut_lerp` | 3.854 | 415.13 | 6.523 | 245.30 | **1.69x** |
+| `tri6_nodal_grey` | 4.104 | 389.88 | 5.516 | 290.09 | **1.34x** |
+| `tri6_tex8_grey_cubic_catmull_rom_direct` | 5.814 | 275.18 | 7.286 | 219.60 | **1.25x** |
+| `tri6_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.625 | 284.46 | 8.920 | 179.38 | **1.59x** |
+| `quad4_nodal_grey` | 2.579 | 620.39 | 6.107 | 261.98 | **2.37x** |
+| `quad4_tex8_grey_cubic_catmull_rom_direct` | 4.317 | 370.65 | 7.950 | 201.26 | **1.84x** |
+| `quad4_tex8_grey_cubic_catmull_rom_lut_lerp` | 4.131 | 387.30 | 9.544 | 167.64 | **2.31x** |
+| `quad8_nodal_grey` | 4.255 | 376.00 | 7.713 | 207.44 | **1.81x** |
+| `quad8_tex8_grey_cubic_catmull_rom_direct` | 5.960 | 268.46 | 9.582 | 166.98 | **1.61x** |
+| `quad8_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.791 | 276.29 | 10.834 | 147.68 | **1.87x** |
+| `quad9_nodal_grey` | 3.698 | 432.62 | 7.077 | 226.07 | **1.91x** |
+| `quad9_tex8_grey_cubic_catmull_rom_direct` | 5.738 | 278.82 | 9.085 | 176.11 | **1.58x** |
+| `quad9_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.505 | 290.66 | 10.480 | 152.67 | **1.90x** |
+
+**`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
+
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | GPU Geom TP (MElem/s) | CPU 8T E2E (ms) | CPU 8T E2E TP (MPx/s) | CPU 8T Geom TP (MElem/s) | GPU vs CPU 8T |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 7.861 | 203.53 | 12.77 | 10.597 | 150.99 | 9.47 | **1.35x** |
+| `tri6_nodal_grey` | 20.082 | 79.67 | 5.00 | 23.707 | 67.49 | 4.23 | **1.18x** |
+| `quad4_nodal_grey` | 9.592 | 166.80 | 10.41 | 14.405 | 111.08 | 6.93 | **1.50x** |
+| `quad8_nodal_grey` | 21.292 | 75.15 | 4.69 | 22.594 | 70.82 | 4.42 | **1.06x** |
+| `quad9_nodal_grey` | 21.604 | 74.06 | 4.62 | 23.202 | 68.96 | 4.30 | **1.07x** |
 
 ---
 

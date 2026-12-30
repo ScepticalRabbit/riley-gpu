@@ -19,12 +19,17 @@
 
 namespace riley_gpu {
 
+// Hot raster-stage AABB (16 B in f32, 32 B in f64) — read per element in raster tiles.
 template <typename T>
-struct ElemBoundsDevice {
+struct alignas(sizeof(T) * 4) ElemRasterBounds {
     T x_min_f;
     T x_max_f;
     T y_min_f;
     T y_max_f;
+};
+
+// Cold binning-stage metadata — read only during tile binning and multi-root dispatch.
+struct ElemBinBounds {
     uint32_t tile_x_min;
     uint32_t tile_x_max;
     uint32_t tile_y_min;
@@ -32,6 +37,83 @@ struct ElemBoundsDevice {
     uint32_t visible;
     uint32_t root_class;
 };
+
+template <typename T>
+__device__ __forceinline__ ElemRasterBounds<T> make_empty_raster_bounds() {
+    ElemRasterBounds<T> b;
+    b.x_min_f = static_cast<T>(1e30);
+    b.x_max_f = static_cast<T>(-1e30);
+    b.y_min_f = static_cast<T>(1e30);
+    b.y_max_f = static_cast<T>(-1e30);
+    return b;
+}
+
+template <typename T>
+__device__ __forceinline__ void finalize_elem_bounds_nodistort(
+    const luca_gpu::CameraDeviceParams<T> &camera,
+    const uint32_t tiles_x,
+    const uint32_t tiles_y,
+    const T x_min,
+    const T x_max,
+    const T y_min,
+    const T y_max,
+    const uint32_t root_class,
+    ElemRasterBounds<T> &raster_out,
+    ElemBinBounds &bin_out
+) {
+    bin_out.visible = 0;
+    bin_out.root_class = root_class;
+
+    const int32_t halo = static_cast<int32_t>(camera.psf_halo_px);
+    const T min_x_bound = static_cast<T>(-halo);
+    const T min_y_bound = static_cast<T>(-halo);
+    const T max_x_bound = static_cast<T>(static_cast<int32_t>(camera.pixels_num_x) + halo);
+    const T max_y_bound = static_cast<T>(static_cast<int32_t>(camera.pixels_num_y) + halo);
+    if (x_max < min_x_bound || x_min > max_x_bound ||
+        y_max < min_y_bound || y_min > max_y_bound)
+    {
+        raster_out = make_empty_raster_bounds<T>();
+        return;
+    }
+
+    const int32_t px_min = lagomath_gpu::max_val(
+        -halo,
+        static_cast<int32_t>(floor(x_min))
+    );
+    const int32_t px_max = lagomath_gpu::min_val(
+        static_cast<int32_t>(camera.pixels_num_x) + halo - 1,
+        static_cast<int32_t>(ceil(x_max))
+    );
+    const int32_t py_min = lagomath_gpu::max_val(
+        -halo,
+        static_cast<int32_t>(floor(y_min))
+    );
+    const int32_t py_max = lagomath_gpu::min_val(
+        static_cast<int32_t>(camera.pixels_num_y) + halo - 1,
+        static_cast<int32_t>(ceil(y_max))
+    );
+
+    if (px_min > px_max || py_min > py_max) {
+        raster_out = make_empty_raster_bounds<T>();
+        return;
+    }
+
+    raster_out.x_min_f = x_min;
+    raster_out.x_max_f = x_max;
+    raster_out.y_min_f = y_min;
+    raster_out.y_max_f = y_max;
+    bin_out.tile_x_min = static_cast<uint32_t>(px_min + halo) / camera.tile_size;
+    bin_out.tile_x_max = lagomath_gpu::min_val(
+        tiles_x - 1,
+        static_cast<uint32_t>(px_max + halo) / camera.tile_size
+    );
+    bin_out.tile_y_min = static_cast<uint32_t>(py_min + halo) / camera.tile_size;
+    bin_out.tile_y_max = lagomath_gpu::min_val(
+        tiles_y - 1,
+        static_cast<uint32_t>(py_max + halo) / camera.tile_size
+    );
+    bin_out.visible = 1;
+}
 
 template <typename T>
 __global__ __launch_bounds__(256) void deform_and_transform_nodes_kernel(
@@ -77,6 +159,195 @@ __global__ __launch_bounds__(256) void deform_and_transform_nodes_kernel(
     coords_proj_xyz[base + 2] = proj_pt.z;
 }
 
+// Fast-path bounds kernel for TRI3 / TRI3OPT without distortion (zero scratch spill).
+template <typename T>
+__global__ __launch_bounds__(256) void calc_elem_bounds_tri3_nodistort_kernel(
+    const uint32_t mesh_type,
+    const uint32_t elems_num,
+    const uint32_t tiles_x,
+    const uint32_t tiles_y,
+    const T *coords_proj_xyz,
+    const uint32_t *connect,
+    ElemRasterBounds<T> *raster_bounds_out,
+    ElemBinBounds *bin_bounds_out,
+    Tri3OptPrecalcDevice<T> *tri3opt_pre_out
+) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
+    const uint32_t elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (elem_idx >= elems_num) {
+        return;
+    }
+
+    ElemBinBounds bin_out;
+    bin_out.visible = 0;
+    bin_out.root_class = 0;
+
+    T nx[3];
+    T ny[3];
+    T nz[3];
+    const uint32_t *elem_nodes = connect + static_cast<size_t>(elem_idx) * 3;
+    #pragma unroll
+    for (int nn = 0; nn < 3; ++nn) {
+        const size_t base = static_cast<size_t>(elem_nodes[nn]) * 3;
+        nx[nn] = coords_proj_xyz[base + 0];
+        ny[nn] = coords_proj_xyz[base + 1];
+        nz[nn] = coords_proj_xyz[base + 2];
+        if (nz[nn] <= TolParams<T>::BEHIND_CAMERA_Z ||
+            nz[nn] <= TolParams<T>::PROJECTIVE_Z_MIN)
+        {
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
+            return;
+        }
+    }
+
+    const T signed_area = edge_fun_3(nx[0], ny[0], nx[1], ny[1], nx[2], ny[2]);
+    if (signed_area <= TolParams<T>::TRI3_SIGNED_AREA) {
+        raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+        bin_bounds_out[elem_idx] = bin_out;
+        return;
+    }
+
+    const T x_min = lagomath_gpu::min_val(nx[0], lagomath_gpu::min_val(nx[1], nx[2]));
+    const T x_max = lagomath_gpu::max_val(nx[0], lagomath_gpu::max_val(nx[1], nx[2]));
+    const T y_min = lagomath_gpu::min_val(ny[0], lagomath_gpu::min_val(ny[1], ny[2]));
+    const T y_max = lagomath_gpu::max_val(ny[0], lagomath_gpu::max_val(ny[1], ny[2]));
+
+    if (tri3opt_pre_out != nullptr &&
+        (mesh_type == RILEY_HIP_MESH_TRI3OPT || mesh_type == RILEY_HIP_MESH_TRI3))
+    {
+        prepare_tri3opt_precalc<T>(nx, ny, nz, signed_area, tri3opt_pre_out[elem_idx]);
+    }
+
+    ElemRasterBounds<T> raster_out;
+    finalize_elem_bounds_nodistort<T>(
+        camera, tiles_x, tiles_y, x_min, x_max, y_min, y_max, 0u, raster_out, bin_out
+    );
+    raster_bounds_out[elem_idx] = raster_out;
+    bin_bounds_out[elem_idx] = bin_out;
+}
+
+// Fast-path bounds kernel for high-order single-root elements without distortion.
+// If solver_mode != SINGLEROOT and any element is FACING_UNCERTAIN, sets *has_multiroot_out = 1.
+template <typename T, int N>
+__global__ __launch_bounds__(256) void calc_elem_bounds_highord_sr_nodistort_kernel(
+    const uint32_t elems_num,
+    const uint32_t tiles_x,
+    const uint32_t tiles_y,
+    const T *coords_proj_xyz,
+    const uint32_t *connect,
+    ElemRasterBounds<T> *raster_bounds_out,
+    ElemBinBounds *bin_bounds_out,
+    SingleRootHullDevice<T> *sr_hulls_out,
+    uint32_t *has_multiroot_out
+) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
+    const uint32_t elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (elem_idx >= elems_num) {
+        return;
+    }
+
+    ElemBinBounds bin_out;
+    bin_out.visible = 0;
+    bin_out.root_class = 0;
+
+    T nx[N];
+    T ny[N];
+    T nz[N];
+    const uint32_t *elem_nodes = connect + static_cast<size_t>(elem_idx) * N;
+    #pragma unroll
+    for (int nn = 0; nn < N; ++nn) {
+        const size_t base = static_cast<size_t>(elem_nodes[nn]) * 3;
+        nx[nn] = coords_proj_xyz[base + 0];
+        ny[nn] = coords_proj_xyz[base + 1];
+        nz[nn] = coords_proj_xyz[base + 2];
+        if (nz[nn] <= TolParams<T>::BEHIND_CAMERA_Z ||
+            nz[nn] <= TolParams<T>::PROJECTIVE_Z_MIN)
+        {
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
+            return;
+        }
+    }
+
+    constexpr int CTRL_N = (N == 8) ? 9 : N;
+    T ctrl_x[CTRL_N];
+    T ctrl_y[CTRL_N];
+    T ctrl_z[CTRL_N];
+    bernstein_control_axis<T, N>(nx, ctrl_x);
+    bernstein_control_axis<T, N>(ny, ctrl_y);
+    bernstein_control_axis<T, N>(nz, ctrl_z);
+    const double min_depth = static_cast<double>(TolParams<T>::PROJECTIVE_Z_MIN);
+    const uint32_t facing = classify_elem_facing<T, N>(ctrl_x, ctrl_y, ctrl_z, min_depth);
+    if (facing == FACING_BACK) {
+        raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+        bin_bounds_out[elem_idx] = bin_out;
+        return;
+    }
+
+    const uint32_t root_class = (facing == FACING_UNCERTAIN) ? 1u : 0u;
+    if (root_class != 0u &&
+        camera.solver_mode != RILEY_HIP_SOLVER_SINGLEROOT &&
+        has_multiroot_out != nullptr)
+    {
+        *has_multiroot_out = 1u;
+    }
+    T x_min = static_cast<T>(1e30);
+    T x_max = static_cast<T>(-1e30);
+    T y_min = static_cast<T>(1e30);
+    T y_max = static_cast<T>(-1e30);
+
+    bool built_hull = false;
+    if (camera.hull_mode != RILEY_HIP_HULL_OFF && sr_hulls_out != nullptr) {
+        T hx[8];
+        T hy[8];
+        int nh = 0;
+        built_hull = build_adaptive_hull_points<T, N>(
+            camera, nx, ny, nz, camera.hull_fallback, hx, hy, nh
+        );
+        if (built_hull) {
+            make_adaptive_tessellation<T, N>(hx, hy, sr_hulls_out[elem_idx]);
+            for (int hh = 0; hh < nh; ++hh) {
+                x_min = lagomath_gpu::min_val(x_min, hx[hh]);
+                x_max = lagomath_gpu::max_val(x_max, hx[hh]);
+                y_min = lagomath_gpu::min_val(y_min, hy[hh]);
+                y_max = lagomath_gpu::max_val(y_max, hy[hh]);
+            }
+        } else {
+            sr_hulls_out[elem_idx].valid = 0;
+        }
+    } else if (sr_hulls_out != nullptr) {
+        sr_hulls_out[elem_idx].valid = 0;
+    }
+
+    if (!built_hull) {
+        #pragma unroll
+        for (int nn = 0; nn < N; ++nn) {
+            const T rx = nx[nn] / nz[nn] + camera.principal_point_x;
+            const T ry = ny[nn] / nz[nn] + camera.principal_point_y;
+            x_min = lagomath_gpu::min_val(x_min, rx);
+            x_max = lagomath_gpu::max_val(x_max, rx);
+            y_min = lagomath_gpu::min_val(y_min, ry);
+            y_max = lagomath_gpu::max_val(y_max, ry);
+        }
+        const T pad_frac = camera.nodal_bbox_padding_fraction;
+        const T pad_x = (x_max - x_min) * pad_frac;
+        const T pad_y = (y_max - y_min) * pad_frac;
+        x_min -= pad_x;
+        x_max += pad_x;
+        y_min -= pad_y;
+        y_max += pad_y;
+    }
+
+    ElemRasterBounds<T> raster_out;
+    finalize_elem_bounds_nodistort<T>(
+        camera, tiles_x, tiles_y, x_min, x_max, y_min, y_max, root_class, raster_out, bin_out
+    );
+    raster_bounds_out[elem_idx] = raster_out;
+    bin_bounds_out[elem_idx] = bin_out;
+}
+
+// General fallback bounds kernel (handles distortion & multi-root Bezier leaves).
 template <typename T>
 __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     const uint32_t mesh_type,
@@ -86,7 +357,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     const uint32_t tiles_y,
     const T *coords_proj_xyz,
     const uint32_t *connect,
-    ElemBoundsDevice<T> *bounds_out,
+    ElemRasterBounds<T> *raster_bounds_out,
+    ElemBinBounds *bin_bounds_out,
     SingleRootHullDevice<T> *sr_hulls_out,
     MultiRootLeavesDevice<T> *mr_leaves_out,
     Tri3OptPrecalcDevice<T> *tri3opt_pre_out
@@ -97,9 +369,9 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
         return;
     }
 
-    ElemBoundsDevice<T> out;
-    out.visible = 0;
-    out.root_class = 0;
+    ElemBinBounds bin_out;
+    bin_out.visible = 0;
+    bin_out.root_class = 0;
 
     T nx[9];
     T ny[9];
@@ -113,7 +385,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
         if (nz[nn] <= TolParams<T>::BEHIND_CAMERA_Z ||
             nz[nn] <= TolParams<T>::PROJECTIVE_Z_MIN)
         {
-            bounds_out[elem_idx] = out;
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
             return;
         }
     }
@@ -130,7 +403,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
             nx[0], ny[0], nx[1], ny[1], nx[2], ny[2]
         );
         if (signed_area <= TolParams<T>::TRI3_SIGNED_AREA) {
-            bounds_out[elem_idx] = out;
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
             return;
         }
         for (int nn = 0; nn < 3; ++nn) {
@@ -143,7 +417,6 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
             prepare_tri3opt_precalc<T>(nx, ny, nz, signed_area, tri3opt_pre_out[elem_idx]);
         }
     } else {
-        // Exact Bernstein control points & facing classification (matching elemfacing.zig).
         T ctrl_x[9];
         T ctrl_y[9];
         T ctrl_z[9];
@@ -178,12 +451,13 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
         }
 
         if (facing == FACING_BACK) {
-            bounds_out[elem_idx] = out;
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
             return;
         }
-        out.root_class = (facing == FACING_UNCERTAIN) ? 1u : 0u;
+        bin_out.root_class = (facing == FACING_UNCERTAIN) ? 1u : 0u;
         const bool use_multiroot =
-            (camera.solver_mode != RILEY_HIP_SOLVER_SINGLEROOT) && (out.root_class != 0u);
+            (camera.solver_mode != RILEY_HIP_SOLVER_SINGLEROOT) && (bin_out.root_class != 0u);
 
         if (use_multiroot) {
             if (mr_leaves_out != nullptr) {
@@ -214,7 +488,6 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
                     }
                 }
             }
-            // Fallback to Bernstein control hull if leaves were empty.
             if (x_min > x_max) {
                 for (int kk = 0; kk < ctrl_count; ++kk) {
                     if (ctrl_z[kk] > TolParams<T>::PROJECTIVE_Z_MIN) {
@@ -228,7 +501,6 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
                 }
             }
         } else {
-            // Single-root path: adaptive hull or padded nodal bbox.
             bool built_hull = false;
             if (camera.hull_mode != RILEY_HIP_HULL_OFF && sr_hulls_out != nullptr) {
                 T hx[8];
@@ -298,13 +570,12 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     }
 
     // Store ideal bounds for pre-Newton rejection in ideal raster space.
-    out.x_min_f = x_min;
-    out.x_max_f = x_max;
-    out.y_min_f = y_min;
-    out.y_max_f = y_max;
+    ElemRasterBounds<T> raster_out;
+    raster_out.x_min_f = x_min;
+    raster_out.x_max_f = x_max;
+    raster_out.y_min_f = y_min;
+    raster_out.y_max_f = y_max;
 
-    // For distorted cameras, intersect ideal bounds with ideal_sensor_bounds and
-    // adaptively sample edges using distort_edge_spacing_px.
     T obs_x_min = x_min;
     T obs_x_max = x_max;
     T obs_y_min = y_min;
@@ -320,7 +591,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
             walk_y_min = lagomath_gpu::max_val(walk_y_min, camera.ideal_sensor_y_min);
             walk_y_max = lagomath_gpu::min_val(walk_y_max, camera.ideal_sensor_y_max);
             if (walk_x_min > walk_x_max || walk_y_min > walk_y_max) {
-                bounds_out[elem_idx] = out;
+                raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+                bin_bounds_out[elem_idx] = bin_out;
                 return;
             }
         }
@@ -373,7 +645,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
         }
 
         if (obs_x_min > obs_x_max || obs_y_min > obs_y_max) {
-            bounds_out[elem_idx] = out;
+            raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+            bin_bounds_out[elem_idx] = bin_out;
             return;
         }
         obs_x_min -= static_cast<T>(1.0);
@@ -390,7 +663,8 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     if (obs_x_max < min_x_bound || obs_x_min > max_x_bound ||
         obs_y_max < min_y_bound || obs_y_min > max_y_bound)
     {
-        bounds_out[elem_idx] = out;
+        raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+        bin_bounds_out[elem_idx] = bin_out;
         return;
     }
 
@@ -412,22 +686,24 @@ __global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     );
 
     if (px_min > px_max || py_min > py_max) {
-        bounds_out[elem_idx] = out;
+        raster_bounds_out[elem_idx] = make_empty_raster_bounds<T>();
+        bin_bounds_out[elem_idx] = bin_out;
         return;
     }
 
-    out.tile_x_min = static_cast<uint32_t>(px_min + halo) / camera.tile_size;
-    out.tile_x_max = lagomath_gpu::min_val(
+    bin_out.tile_x_min = static_cast<uint32_t>(px_min + halo) / camera.tile_size;
+    bin_out.tile_x_max = lagomath_gpu::min_val(
         tiles_x - 1,
         static_cast<uint32_t>(px_max + halo) / camera.tile_size
     );
-    out.tile_y_min = static_cast<uint32_t>(py_min + halo) / camera.tile_size;
-    out.tile_y_max = lagomath_gpu::min_val(
+    bin_out.tile_y_min = static_cast<uint32_t>(py_min + halo) / camera.tile_size;
+    bin_out.tile_y_max = lagomath_gpu::min_val(
         tiles_y - 1,
         static_cast<uint32_t>(py_max + halo) / camera.tile_size
     );
-    out.visible = 1;
-    bounds_out[elem_idx] = out;
+    bin_out.visible = 1;
+    raster_bounds_out[elem_idx] = raster_out;
+    bin_bounds_out[elem_idx] = bin_out;
 }
 
 } // namespace riley_gpu
