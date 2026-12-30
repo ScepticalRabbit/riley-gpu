@@ -13,6 +13,7 @@
 #include "lagomath_hip.hpp"
 #include "luca_hip.hpp"
 #include "geometrykernels_hip.hpp"
+#include "elemfacing_hip.hpp"
 
 namespace riley_gpu {
 
@@ -27,6 +28,7 @@ struct ElemBoundsDevice {
     uint32_t tile_y_min;
     uint32_t tile_y_max;
     uint32_t visible;
+    uint32_t root_class;
 };
 
 template <typename T>
@@ -160,6 +162,7 @@ __global__ void calc_elem_bounds_kernel(
 
     ElemBoundsDevice<T> out;
     out.visible = 0;
+    out.root_class = 0;
 
     T nx[9];
     T ny[9];
@@ -200,40 +203,57 @@ __global__ void calc_elem_bounds_kernel(
             y_max = lagomath_gpu::max_val(y_max, ny[nn]);
         }
     } else {
-        // Backface check at centroid + corner nodes.
-        bool any_front = false;
+        // Exact Bernstein control points & facing classification (matching elemfacing.zig).
+        T ctrl_x[9];
+        T ctrl_y[9];
+        T ctrl_z[9];
+        int ctrl_count = 0;
+        uint32_t facing = FACING_UNCERTAIN;
+        const double min_depth = static_cast<double>(TolParams<T>::PROJECTIVE_Z_MIN);
+
         if (mesh_type == RILEY_HIP_MESH_QUAD4) {
-            const T c_jac = eval_projected_jacobian_sign<T, 4>(
-                nx, ny, nz, static_cast<T>(0.0), static_cast<T>(0.0)
-            );
-            any_front = (c_jac > static_cast<T>(0.0));
+            ctrl_count = 4;
+            bernstein_control_axis<T, 4>(nx, ctrl_x);
+            bernstein_control_axis<T, 4>(ny, ctrl_y);
+            bernstein_control_axis<T, 4>(nz, ctrl_z);
+            facing = classify_elem_facing<T, 4>(ctrl_x, ctrl_y, ctrl_z, min_depth);
         } else if (mesh_type == RILEY_HIP_MESH_TRI6) {
-            const T third = static_cast<T>(1.0) / static_cast<T>(3.0);
-            any_front =
-                (eval_projected_jacobian_sign<T, 6>(nx, ny, nz, third, third) > 0) ||
-                (eval_projected_jacobian_sign<T, 6>(nx, ny, nz, 0, 0) > 0) ||
-                (eval_projected_jacobian_sign<T, 6>(nx, ny, nz, 1, 0) > 0) ||
-                (eval_projected_jacobian_sign<T, 6>(nx, ny, nz, 0, 1) > 0);
+            ctrl_count = 6;
+            bernstein_control_axis<T, 6>(nx, ctrl_x);
+            bernstein_control_axis<T, 6>(ny, ctrl_y);
+            bernstein_control_axis<T, 6>(nz, ctrl_z);
+            facing = classify_elem_facing<T, 6>(ctrl_x, ctrl_y, ctrl_z, min_depth);
         } else if (mesh_type == RILEY_HIP_MESH_QUAD8) {
-            any_front =
-                (eval_projected_jacobian_sign<T, 8>(nx, ny, nz, 0, 0) > 0) ||
-                (eval_projected_jacobian_sign<T, 8>(nx, ny, nz, -1, -1) > 0) ||
-                (eval_projected_jacobian_sign<T, 8>(nx, ny, nz, 1, -1) > 0) ||
-                (eval_projected_jacobian_sign<T, 8>(nx, ny, nz, 1, 1) > 0) ||
-                (eval_projected_jacobian_sign<T, 8>(nx, ny, nz, -1, 1) > 0);
+            ctrl_count = 9;
+            bernstein_control_axis<T, 8>(nx, ctrl_x);
+            bernstein_control_axis<T, 8>(ny, ctrl_y);
+            bernstein_control_axis<T, 8>(nz, ctrl_z);
+            facing = classify_elem_facing<T, 8>(ctrl_x, ctrl_y, ctrl_z, min_depth);
         } else if (mesh_type == RILEY_HIP_MESH_QUAD9) {
-            any_front =
-                (eval_projected_jacobian_sign<T, 9>(nx, ny, nz, 0, 0) > 0) ||
-                (eval_projected_jacobian_sign<T, 9>(nx, ny, nz, -1, -1) > 0) ||
-                (eval_projected_jacobian_sign<T, 9>(nx, ny, nz, 1, -1) > 0) ||
-                (eval_projected_jacobian_sign<T, 9>(nx, ny, nz, 1, 1) > 0) ||
-                (eval_projected_jacobian_sign<T, 9>(nx, ny, nz, -1, 1) > 0);
+            ctrl_count = 9;
+            bernstein_control_axis<T, 9>(nx, ctrl_x);
+            bernstein_control_axis<T, 9>(ny, ctrl_y);
+            bernstein_control_axis<T, 9>(nz, ctrl_z);
+            facing = classify_elem_facing<T, 9>(ctrl_x, ctrl_y, ctrl_z, min_depth);
         }
-        if (!any_front) {
+
+        if (facing == FACING_BACK) {
             bounds_out[elem_idx] = out;
             return;
         }
+        out.root_class = (facing == FACING_UNCERTAIN) ? 1u : 0u;
 
+        // Convex hull of Bernstein control points strictly encloses the rational patch!
+        for (int kk = 0; kk < ctrl_count; ++kk) {
+            if (ctrl_z[kk] > TolParams<T>::PROJECTIVE_Z_MIN) {
+                const T rx = ctrl_x[kk] / ctrl_z[kk] + camera.principal_point_x;
+                const T ry = ctrl_y[kk] / ctrl_z[kk] + camera.principal_point_y;
+                x_min = lagomath_gpu::min_val(x_min, rx);
+                x_max = lagomath_gpu::max_val(x_max, rx);
+                y_min = lagomath_gpu::min_val(y_min, ry);
+                y_max = lagomath_gpu::max_val(y_max, ry);
+            }
+        }
         for (uint32_t nn = 0; nn < nodes_per_elem; ++nn) {
             const T rx = nx[nn] / nz[nn] + camera.principal_point_x;
             const T ry = ny[nn] / nz[nn] + camera.principal_point_y;
@@ -242,18 +262,6 @@ __global__ void calc_elem_bounds_kernel(
             y_min = lagomath_gpu::min_val(y_min, ry);
             y_max = lagomath_gpu::max_val(y_max, ry);
         }
-
-        if (mesh_type == RILEY_HIP_MESH_TRI6) {
-            expand_bbox_bezier_mid(camera, nx[0], ny[0], nz[0], nx[3], ny[3], nz[3], nx[1], ny[1], nz[1], x_min, x_max, y_min, y_max);
-            expand_bbox_bezier_mid(camera, nx[1], ny[1], nz[1], nx[4], ny[4], nz[4], nx[2], ny[2], nz[2], x_min, x_max, y_min, y_max);
-            expand_bbox_bezier_mid(camera, nx[2], ny[2], nz[2], nx[5], ny[5], nz[5], nx[0], ny[0], nz[0], x_min, x_max, y_min, y_max);
-        } else if (mesh_type == RILEY_HIP_MESH_QUAD8 || mesh_type == RILEY_HIP_MESH_QUAD9) {
-            expand_bbox_bezier_mid(camera, nx[0], ny[0], nz[0], nx[4], ny[4], nz[4], nx[1], ny[1], nz[1], x_min, x_max, y_min, y_max);
-            expand_bbox_bezier_mid(camera, nx[1], ny[1], nz[1], nx[5], ny[5], nz[5], nx[2], ny[2], nz[2], x_min, x_max, y_min, y_max);
-            expand_bbox_bezier_mid(camera, nx[2], ny[2], nz[2], nx[6], ny[6], nz[6], nx[3], ny[3], nz[3], x_min, x_max, y_min, y_max);
-            expand_bbox_bezier_mid(camera, nx[3], ny[3], nz[3], nx[7], ny[7], nz[7], nx[0], ny[0], nz[0], x_min, x_max, y_min, y_max);
-        }
-
         if (mesh_type != RILEY_HIP_MESH_QUAD4) {
             x_min -= static_cast<T>(1.0);
             x_max += static_cast<T>(1.0);
@@ -262,10 +270,59 @@ __global__ void calc_elem_bounds_kernel(
         }
     }
 
+    // Store ideal bounds for pre-Newton rejection in ideal raster space.
+    out.x_min_f = x_min;
+    out.x_max_f = x_max;
+    out.y_min_f = y_min;
+    out.y_max_f = y_max;
+
+    // For distorted cameras, map the perimeter of the ideal AABB through forward
+    // distortion to get the observed screen-space tile range.
+    T obs_x_min = x_min;
+    T obs_x_max = x_max;
+    T obs_y_min = y_min;
+    T obs_y_max = y_max;
+    if (camera.distort.model_type != luca_gpu::DISTORT_NONE) {
+        obs_x_min = static_cast<T>(1e30);
+        obs_x_max = static_cast<T>(-1e30);
+        obs_y_min = static_cast<T>(1e30);
+        obs_y_max = static_cast<T>(-1e30);
+        constexpr int SAMPLES = 16;
+        const T dx = (x_max - x_min) / static_cast<T>(SAMPLES);
+        const T dy = (y_max - y_min) / static_cast<T>(SAMPLES);
+        for (int ss = 0; ss <= SAMPLES; ++ss) {
+            const T s_f = static_cast<T>(ss);
+            const T edge_pts[4][2] = {
+                { x_min + s_f * dx, y_min },
+                { x_min + s_f * dx, y_max },
+                { x_min, y_min + s_f * dy },
+                { x_max, y_min + s_f * dy }
+            };
+            for (int ee = 0; ee < 4; ++ee) {
+                const T nx_i = (edge_pts[ee][0] - camera.principal_point_x) / camera.focal_px_x;
+                const T ny_i = (edge_pts[ee][1] - camera.principal_point_y) / camera.focal_px_y;
+                T nx_d = nx_i;
+                T ny_d = ny_i;
+                if (luca_gpu::distort_ford_norm<T>(camera.distort, nx_i, ny_i, nx_d, ny_d)) {
+                    const T ox = nx_d * camera.focal_px_x + camera.principal_point_x;
+                    const T oy = ny_d * camera.focal_px_y + camera.principal_point_y;
+                    obs_x_min = lagomath_gpu::min_val(obs_x_min, ox);
+                    obs_x_max = lagomath_gpu::max_val(obs_x_max, ox);
+                    obs_y_min = lagomath_gpu::min_val(obs_y_min, oy);
+                    obs_y_max = lagomath_gpu::max_val(obs_y_max, oy);
+                }
+            }
+        }
+        obs_x_min -= static_cast<T>(1.0);
+        obs_x_max += static_cast<T>(1.0);
+        obs_y_min -= static_cast<T>(1.0);
+        obs_y_max += static_cast<T>(1.0);
+    }
+
     const T width_f = static_cast<T>(camera.pixels_num_x);
     const T height_f = static_cast<T>(camera.pixels_num_y);
-    if (x_max < static_cast<T>(0.0) || x_min > width_f ||
-        y_max < static_cast<T>(0.0) || y_min > height_f)
+    if (obs_x_max < static_cast<T>(0.0) || obs_x_min > width_f ||
+        obs_y_max < static_cast<T>(0.0) || obs_y_min > height_f)
     {
         bounds_out[elem_idx] = out;
         return;
@@ -273,19 +330,19 @@ __global__ void calc_elem_bounds_kernel(
 
     const int32_t px_min = lagomath_gpu::max_val(
         static_cast<int32_t>(0),
-        static_cast<int32_t>(floor(x_min))
+        static_cast<int32_t>(floor(obs_x_min))
     );
     const int32_t px_max = lagomath_gpu::min_val(
         static_cast<int32_t>(camera.pixels_num_x) - 1,
-        static_cast<int32_t>(ceil(x_max))
+        static_cast<int32_t>(ceil(obs_x_max))
     );
     const int32_t py_min = lagomath_gpu::max_val(
         static_cast<int32_t>(0),
-        static_cast<int32_t>(floor(y_min))
+        static_cast<int32_t>(floor(obs_y_min))
     );
     const int32_t py_max = lagomath_gpu::min_val(
         static_cast<int32_t>(camera.pixels_num_y) - 1,
-        static_cast<int32_t>(ceil(y_max))
+        static_cast<int32_t>(ceil(obs_y_max))
     );
 
     if (px_min > px_max || py_min > py_max) {
@@ -293,10 +350,6 @@ __global__ void calc_elem_bounds_kernel(
         return;
     }
 
-    out.x_min_f = x_min;
-    out.x_max_f = x_max;
-    out.y_min_f = y_min;
-    out.y_max_f = y_max;
     out.tile_x_min = static_cast<uint32_t>(px_min) / camera.tile_size;
     out.tile_x_max = lagomath_gpu::min_val(
         tiles_x - 1,

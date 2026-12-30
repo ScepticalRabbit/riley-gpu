@@ -8,6 +8,7 @@ const std = @import("std");
 const buildconfig = @import("../buildconfig.zig");
 const lagomath = @import("../lagomath/lagomath.zig");
 const rotation = @import("rotation.zig");
+const cameramodels = @import("cameramodels.zig");
 const shadertypes = @import("shadertypes.zig");
 const imageio = @import("imageio.zig");
 const F = buildconfig.F;
@@ -29,9 +30,8 @@ pub const SubPixelCenterMap = enum {
     per_tile,
 };
 
-pub const DistortParams = union(enum) {
-    none,
-};
+pub const DistortParams = cameramodels.DistortParams;
+pub const DistortModel = cameramodels.DistortModel;
 
 pub const RasterOffsets = struct {
     x_off: F,
@@ -86,6 +86,7 @@ pub const CameraPrepared = struct {
     image_dist: F,
     cam_to_world_mat: Mat44F,
     world_to_cam_mat: Mat44F,
+    distort: DistortModel,
     coord_sys: CameraCoordSys,
     render_format: shadertypes.RenderFormat,
     output_files: []const imageio.ImageSaveOpts,
@@ -119,6 +120,7 @@ pub const CameraPrepared = struct {
         cam_to_world_mat.insertSubMat(0, 0, 3, 3, input.rot_world.matrix);
 
         const world_to_cam_mat = lagomath.Mat44Ops.inv(F, cam_to_world_mat);
+        const distort = try DistortModel.init(input.distort);
 
         return .{
             .pixels_num = input.pixels_num,
@@ -135,9 +137,17 @@ pub const CameraPrepared = struct {
             .image_dist = image_dist,
             .cam_to_world_mat = cam_to_world_mat,
             .world_to_cam_mat = world_to_cam_mat,
+            .distort = distort,
             .coord_sys = input.coord_sys,
             .render_format = input.render_format,
             .output_files = input.output_files,
+        };
+    }
+
+    pub fn calcFocalPx(self: *const Self) struct { fx: F, fy: F } {
+        return .{
+            .fx = self.focal_length / self.pixels_size[0],
+            .fy = self.focal_length / self.pixels_size[1],
         };
     }
 

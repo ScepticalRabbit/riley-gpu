@@ -8,7 +8,22 @@ const std = @import("std");
 const rileygpu = @import("rileygpu");
 const luca = rileygpu.luca;
 const maths = rileygpu.maths;
+const oneelem = @import("tests/test_basic_oneelem.zig");
+const twoshapes = @import("tests/test_basic_twoshapes.zig");
+const featurezoo = @import("tests/test_basic_featurezoo.zig");
 const F = maths.F;
+
+test "basic oneelem: 30 deformed single-element cases vs CPU Riley gold" {
+    try oneelem.run(std.testing.allocator, std.testing.io);
+}
+
+test "basic twoshapes: 60 multi-shape shader & texture cases vs CPU Riley gold" {
+    try twoshapes.run(std.testing.allocator, std.testing.io);
+}
+
+test "basic featurezoo: mixed 6-mesh mono & RGB scenes with distortion vs CPU Riley gold" {
+    try featurezoo.run(std.testing.allocator, std.testing.io);
+}
 
 test "basic HIP smoke add f64 and f32" {
     const lhs_f64 = [_]f64{ 1.0, 2.5, -3.0, 4.25 };

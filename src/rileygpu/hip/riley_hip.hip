@@ -125,6 +125,9 @@ struct MeshDeviceAlloc {
     T *d_coords_proj = nullptr;
     uint32_t *d_connect = nullptr;
     T *d_shader_field = nullptr;
+    T *d_uv_coords = nullptr;
+    T *d_normals = nullptr;
+    T *d_tex_data = nullptr;
     riley_gpu::ElemBoundsDevice<T> *d_bounds = nullptr;
 
     void release() {
@@ -134,6 +137,9 @@ struct MeshDeviceAlloc {
         if (d_coords_proj) (void)hipFree(d_coords_proj);
         if (d_connect) (void)hipFree(d_connect);
         if (d_shader_field) (void)hipFree(d_shader_field);
+        if (d_uv_coords) (void)hipFree(d_uv_coords);
+        if (d_normals) (void)hipFree(d_normals);
+        if (d_tex_data) (void)hipFree(d_tex_data);
         if (d_bounds) (void)hipFree(d_bounds);
     }
 };
@@ -159,6 +165,12 @@ int run_raster_frame(
     cam.tile_size = (camera_in->tile_size > 0 && camera_in->tile_size <= 32)
         ? camera_in->tile_size
         : 16u;
+    cam.solver_mode = camera_in->solver_mode;
+    cam.out_channels = (camera_in->out_channels > 0 && camera_in->out_channels <= 8)
+        ? camera_in->out_channels
+        : 1u;
+    cam.focal_px_x = camera_in->focal_px_x;
+    cam.focal_px_y = camera_in->focal_px_y;
     cam.image_dist = camera_in->image_dist;
     cam.image_dims_x = camera_in->image_dims_x;
     cam.image_dims_y = camera_in->image_dims_y;
@@ -167,6 +179,29 @@ int run_raster_frame(
     cam.background_value = camera_in->background_value;
     for (int ii = 0; ii < 16; ++ii) {
         cam.world_to_cam_mat[ii] = camera_in->world_to_cam_mat[ii];
+    }
+    cam.distort.model_type = camera_in->distort_type;
+    cam.distort.has_tilt = camera_in->distort_has_tilt;
+    cam.distort.poly_degree = camera_in->distort_poly_degree;
+    cam.distort.poly_mode = camera_in->distort_poly_mode;
+    cam.distort.k1 = camera_in->distort_k[0];
+    cam.distort.k2 = camera_in->distort_k[1];
+    cam.distort.k3 = camera_in->distort_k[2];
+    cam.distort.k4 = camera_in->distort_k[3];
+    cam.distort.k5 = camera_in->distort_k[4];
+    cam.distort.k6 = camera_in->distort_k[5];
+    cam.distort.p1 = camera_in->distort_p[0];
+    cam.distort.p2 = camera_in->distort_p[1];
+    cam.distort.s1 = camera_in->distort_s[0];
+    cam.distort.s2 = camera_in->distort_s[1];
+    cam.distort.s3 = camera_in->distort_s[2];
+    cam.distort.s4 = camera_in->distort_s[3];
+    for (int ii = 0; ii < 9; ++ii) {
+        cam.distort.tilt_ford[ii] = camera_in->distort_tilt_ford[ii];
+        cam.distort.tilt_inv[ii] = camera_in->distort_tilt_inv[ii];
+    }
+    for (int ii = 0; ii < RILEY_HIP_POLY_MAX_COEFFS; ++ii) {
+        cam.distort.poly_coeffs[ii] = camera_in->distort_poly_coeffs[ii];
     }
 
     const uint32_t tiles_x = (cam.pixels_num_x + cam.tile_size - 1) / cam.tile_size;
@@ -202,7 +237,9 @@ int run_raster_frame(
     };
 
     const size_t img_count =
-        static_cast<size_t>(cam.pixels_num_x) * static_cast<size_t>(cam.pixels_num_y);
+        static_cast<size_t>(cam.out_channels) *
+        static_cast<size_t>(cam.pixels_num_x) *
+        static_cast<size_t>(cam.pixels_num_y);
     if (hipMalloc(&d_tile_counts, total_tiles * sizeof(uint32_t)) != hipSuccess ||
         hipMalloc(&d_tile_offsets, (total_tiles + 1) * sizeof(uint32_t)) != hipSuccess ||
         hipMalloc(&d_tile_cursors, total_tiles * sizeof(uint32_t)) != hipSuccess ||
@@ -260,15 +297,59 @@ int run_raster_frame(
         }
 
         if (src.shader_field != nullptr) {
-            const size_t field_count = (src.shader_kind == RILEY_HIP_SHADER_ELEM)
+            const size_t field_items = (src.shader_kind == RILEY_HIP_SHADER_ELEM)
                 ? static_cast<size_t>(src.elems_num)
                 : static_cast<size_t>(src.nodes_num);
-            const size_t field_bytes = field_count * sizeof(T);
+            const size_t field_chans = (src.shader_channels > 0) ? src.shader_channels : 1u;
+            const size_t field_bytes = field_items * field_chans * sizeof(T);
             if (hipMalloc(&dst.d_shader_field, field_bytes) != hipSuccess) {
                 cleanup();
                 return RILEY_HIP_ERR_OOM;
             }
             if (hipMemcpy(dst.d_shader_field, src.shader_field, field_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+        }
+
+        if (src.uv_coords != nullptr) {
+            const size_t uv_bytes = static_cast<size_t>(src.nodes_num) * 2 * sizeof(T);
+            if (hipMalloc(&dst.d_uv_coords, uv_bytes) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_OOM;
+            }
+            if (hipMemcpy(dst.d_uv_coords, src.uv_coords, uv_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+        }
+
+        if (src.normals_xyz != nullptr && src.normal_mode != RILEY_HIP_NORMAL_NONE) {
+            const size_t norm_count = (src.normal_mode == RILEY_HIP_NORMAL_PER_ELEM_NODE)
+                ? (static_cast<size_t>(src.elems_num) * src.nodes_per_elem)
+                : static_cast<size_t>(src.nodes_num);
+            const size_t norm_bytes = norm_count * 3 * sizeof(T);
+            if (hipMalloc(&dst.d_normals, norm_bytes) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_OOM;
+            }
+            if (hipMemcpy(dst.d_normals, src.normals_xyz, norm_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+        }
+
+        if (src.tex_data != nullptr && src.tex_rows > 0 && src.tex_cols > 0 && src.tex_chans > 0) {
+            const size_t tex_bytes =
+                static_cast<size_t>(src.tex_chans) *
+                static_cast<size_t>(src.tex_rows) *
+                static_cast<size_t>(src.tex_cols) *
+                sizeof(T);
+            if (hipMalloc(&dst.d_tex_data, tex_bytes) != hipSuccess) {
+                cleanup();
+                return RILEY_HIP_ERR_OOM;
+            }
+            if (hipMemcpy(dst.d_tex_data, src.tex_data, tex_bytes, hipMemcpyHostToDevice) != hipSuccess) {
                 cleanup();
                 return RILEY_HIP_ERR_RUNTIME;
             }
@@ -340,15 +421,27 @@ int run_raster_frame(
         view.nodes_per_elem = src.nodes_per_elem;
         view.shader_kind = src.shader_kind;
         view.coord_mode = src.coord_mode;
+        view.shader_channels = (src.shader_channels > 0) ? src.shader_channels : 1u;
+        view.normal_mode = src.normal_mode;
+        view.tex_rows = src.tex_rows;
+        view.tex_cols = src.tex_cols;
+        view.tex_chans = src.tex_chans;
+        view.tex_samp = src.tex_samp;
         view.coords_ref_xyz = dst.d_coords_ref;
         view.coords_def_xyz = dst.d_coords_def;
         view.coords_proj_xyz = dst.d_coords_proj;
         view.connect = dst.d_connect;
         view.shader_field = dst.d_shader_field;
+        view.uv_coords = dst.d_uv_coords;
+        view.normals_xyz = dst.d_normals;
+        view.tex_data = dst.d_tex_data;
         view.shader_const_val = src.shader_const_val;
         view.shader_linear_coeffs[0] = src.shader_linear_coeffs[0];
         view.shader_linear_coeffs[1] = src.shader_linear_coeffs[1];
         view.shader_linear_coeffs[2] = src.shader_linear_coeffs[2];
+        for (int ii = 0; ii < 6; ++ii) {
+            view.shader_extra_params[ii] = src.shader_extra_params[ii];
+        }
         view.shader_coord_scale[0] = src.shader_coord_scale[0];
         view.shader_coord_scale[1] = src.shader_coord_scale[1];
         view.shader_coord_offset[0] = src.shader_coord_offset[0];

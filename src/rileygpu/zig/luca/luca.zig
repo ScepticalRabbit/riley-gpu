@@ -7,6 +7,7 @@
 pub const lagomath = @import("../lagomath/lagomath.zig");
 
 pub const rotation = @import("rotation.zig");
+pub const cameramodels = @import("cameramodels.zig");
 pub const fieldtypes = @import("fieldtypes.zig");
 pub const imageops = @import("imageops.zig");
 pub const imageio = @import("imageio.zig");
@@ -19,6 +20,9 @@ pub const sceneops = @import("sceneops.zig");
 pub const cameraframeops = @import("cameraframeops.zig");
 pub const csvio = @import("csvio.zig");
 pub const meshio = @import("meshio.zig");
+pub const uvio = @import("uvio.zig");
+pub const texturetypes = @import("texturetypes.zig");
+pub const normals = @import("normals.zig");
 
 // --------------------------------------------------------------------------------------
 // Re-Exported Public Types
@@ -48,8 +52,22 @@ pub const Connect = meshtypes.Connect;
 pub const MeshInput = meshtypes.MeshInput;
 pub const CameraCoordSys = cameratypes.CameraCoordSys;
 pub const SubPixelCenterMap = cameratypes.SubPixelCenterMap;
-pub const DistortParams = cameratypes.DistortParams;
+pub const DistortParams = cameramodels.DistortParams;
+pub const DistortModel = cameramodels.DistortModel;
+pub const BrownConParams = cameramodels.BrownConParams;
+pub const BrownConExtParams = cameramodels.BrownConExtParams;
+pub const PolyMap = cameramodels.PolyMap;
+pub const PolyMode = cameramodels.PolyMode;
+pub const BrownConPoly = cameramodels.BrownConPoly;
+pub const BrownConExtPolyParams = cameramodels.BrownConExtPolyParams;
 pub const FOVScaling = cameratypes.FOVScaling;
 pub const CameraInput = cameratypes.CameraInput;
 pub const CameraPrepared = cameratypes.CameraPrepared;
 pub const Bounds3D = sceneops.Bounds3D;
+pub const UVMap = uvio.UVMap;
+pub const TexSamp = texturetypes.TexSamp;
+pub const TexSampMode = texturetypes.TexSampMode;
+pub const TexSampConfig = texturetypes.TexSampConfig;
+pub const TexDataFix = texturetypes.TexDataFix;
+pub const TexInput = shadertypes.TexInput;
+pub const NormalType = normals.NormalType;

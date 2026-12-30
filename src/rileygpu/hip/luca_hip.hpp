@@ -9,6 +9,7 @@
 
 #include <hip/hip_runtime.h>
 #include "lagomath_hip.hpp"
+#include "cameramodels_hip.hpp"
 
 namespace luca_gpu {
 
@@ -18,6 +19,10 @@ struct CameraDeviceParams {
     uint32_t pixels_num_y;
     uint32_t sub_sample;
     uint32_t tile_size;
+    uint32_t solver_mode;
+    uint32_t out_channels;
+    T focal_px_x;
+    T focal_px_y;
     T image_dist;
     T image_dims_x;
     T image_dims_y;
@@ -25,6 +30,7 @@ struct CameraDeviceParams {
     T principal_point_y;
     T background_value;
     T world_to_cam_mat[16];
+    DistortDeviceParams<T> distort;
 };
 
 template <typename T>

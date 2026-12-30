@@ -55,7 +55,7 @@ pub const DistortionTuning = struct {
 };
 
 pub const SolverTuning = struct {
-    mode: SolverMode = .singleroot,
+    mode: SolverMode = .multiroot_fast,
 };
 
 pub const SolverMode = enum {

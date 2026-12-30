@@ -8,6 +8,7 @@ const std = @import("std");
 const buildconfig = @import("../buildconfig.zig");
 const lagomath = @import("../lagomath/lagomath.zig");
 const fieldtypes = @import("fieldtypes.zig");
+const normals = @import("normals.zig");
 const shadertypes = @import("shadertypes.zig");
 const F = buildconfig.F;
 
@@ -149,6 +150,7 @@ pub const Connect = struct {
 
 pub const MeshInput = struct {
     mesh_type: MeshType,
+    normals: normals.NormalType = .exact,
     coords: Coords,
     connect: Connect,
     disp: ?fieldtypes.Field = null,

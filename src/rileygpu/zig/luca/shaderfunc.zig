@@ -45,10 +45,27 @@ pub const LinearParams = struct {
 };
 
 pub const CheckerParams = struct {
-    low: F = 0.0,
-    high: F = 1.0,
-    low_rgb: [3]F = .{ 0.1, 0.1, 0.1 },
-    high_rgb: [3]F = .{ 0.9, 0.9, 0.9 },
+    levels: [2]F = .{ 0.0, 1.0 },
+    levels_rgb: [2][3]F = .{
+        .{ 0.0, 0.0, 0.0 },
+        .{ 1.0, 1.0, 1.0 },
+    },
+};
+
+pub const LambertianParams = struct {
+    coeffs: [2]F = .{ 0.5, 0.5 },
+    coeffs_rgb: [3][2]F = .{
+        .{ 0.5, 0.5 },
+        .{ 0.375, 0.375 },
+        .{ 0.25, 0.25 },
+    },
+};
+
+pub const EggboxParams = struct {
+    pitch: [2]F = .{ 1.0, 1.0 },
+    phase: [2]F = .{ 0.0, 0.0 },
+    mean: F = 0.5,
+    contrast: F = 0.4,
 };
 
 pub const FuncShaderSettings = union(enum) {
@@ -56,6 +73,8 @@ pub const FuncShaderSettings = union(enum) {
     constant: ConstantParams,
     linear: LinearParams,
     checker: CheckerParams,
+    lambertian_normal_z: LambertianParams,
+    eggbox: EggboxParams,
 };
 
 pub const FuncShaderParams = struct {

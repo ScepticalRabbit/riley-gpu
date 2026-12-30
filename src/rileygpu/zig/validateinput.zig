@@ -86,7 +86,7 @@ pub fn validateSceneInputs(
                     }
                     frames_num = @max(frames_num, elem_shader.field.getTimeN());
                 },
-                .func => {},
+                .func, .tex_u8, .tex_u16, .tex_f => {},
             }
         }
     }

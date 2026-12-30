@@ -126,7 +126,7 @@ __device__ __forceinline__ bool solve_tri3_hyperb(
 }
 
 template <typename T, int N, int ITER_MAX>
-__device__ __forceinline__ bool solve_high_ord_newton(
+__device__ __forceinline__ bool solve_high_ord_newton_seeded(
     const T node_x[N],
     const T node_y[N],
     const T node_w[N],
@@ -134,6 +134,8 @@ __device__ __forceinline__ bool solve_high_ord_newton(
     const T pixel_y,
     const T x_offset,
     const T y_offset,
+    const T xi_seed,
+    const T eta_seed,
     T weights_out[N],
     T &inv_z_out,
     T &xi_out,
@@ -154,8 +156,8 @@ __device__ __forceinline__ bool solve_high_ord_newton(
     constexpr bool USE_RELAXED_RESID = std::is_same<T, float>::value;
     constexpr bool LIM_PARA_STEP = std::is_same<T, float>::value;
 
-    T xi = (N == 6) ? (static_cast<T>(1.0) / static_cast<T>(3.0)) : static_cast<T>(0.0);
-    T eta = (N == 6) ? (static_cast<T>(1.0) / static_cast<T>(3.0)) : static_cast<T>(0.0);
+    T xi = xi_seed;
+    T eta = eta_seed;
 
     T term_x[N];
     T term_y[N];
@@ -278,6 +280,144 @@ __device__ __forceinline__ bool solve_high_ord_newton(
     }
 
     return false;
+}
+
+template <typename T, int N, int ITER_MAX>
+__device__ __forceinline__ bool solve_high_ord_newton(
+    const T node_x[N],
+    const T node_y[N],
+    const T node_w[N],
+    const T pixel_x,
+    const T pixel_y,
+    const T x_offset,
+    const T y_offset,
+    T weights_out[N],
+    T &inv_z_out,
+    T &xi_out,
+    T &eta_out
+) {
+    const T xi_seed = (N == 6)
+        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
+        : static_cast<T>(0.0);
+    const T eta_seed = (N == 6)
+        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
+        : static_cast<T>(0.0);
+    return solve_high_ord_newton_seeded<T, N, ITER_MAX>(
+        node_x, node_y, node_w,
+        pixel_x, pixel_y, x_offset, y_offset,
+        xi_seed, eta_seed,
+        weights_out, inv_z_out, xi_out, eta_out
+    );
+}
+
+template <typename T, int N>
+__device__ __forceinline__ void get_multiroot_seed(
+    const int seed_idx,
+    T &xi_out,
+    T &eta_out
+) {
+    constexpr T CENTER = (N == 6)
+        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
+        : static_cast<T>(0.0);
+    constexpr T CONTRACT = static_cast<T>(0.95);
+
+    T px = CENTER;
+    T py = CENTER;
+
+    if constexpr (N == 4) {
+        const T parents[4][2] = {
+            { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
+        };
+        if (seed_idx < 4) {
+            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
+            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
+        } else if (seed_idx < 8) {
+            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 4][0]);
+            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 4][1]);
+        }
+    } else if constexpr (N == 6) {
+        const T parents[6][2] = {
+            { 0, 0 }, { 1, 0 }, { 0, 1 },
+            { static_cast<T>(0.5), 0 },
+            { static_cast<T>(0.5), static_cast<T>(0.5) },
+            { 0, static_cast<T>(0.5) }
+        };
+        if (seed_idx < 6) {
+            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
+            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
+        } else if (seed_idx < 12) {
+            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 6][0]);
+            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 6][1]);
+        }
+    } else if constexpr (N == 8 || N == 9) {
+        const T parents[8][2] = {
+            { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 },
+            { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 }
+        };
+        if (seed_idx < 8) {
+            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
+            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
+        } else if (seed_idx < 16) {
+            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 8][0]);
+            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 8][1]);
+        }
+    }
+
+    xi_out = px;
+    eta_out = py;
+}
+
+template <typename T, int N, int ITER_MAX>
+__device__ __forceinline__ bool solve_high_ord_multiroot(
+    const T node_x[N],
+    const T node_y[N],
+    const T node_w[N],
+    const T pixel_x,
+    const T pixel_y,
+    const T x_offset,
+    const T y_offset,
+    T weights_out[N],
+    T &inv_z_out,
+    T &xi_out,
+    T &eta_out
+) {
+    constexpr int NUM_SEEDS = (N == 4) ? 9 : ((N == 6) ? 13 : 17);
+    bool found = false;
+    T best_inv_z = static_cast<T>(0.0);
+    T cand_weights[N];
+
+    for (int ss = 0; ss < NUM_SEEDS; ++ss) {
+        T xi_seed = static_cast<T>(0.0);
+        T eta_seed = static_cast<T>(0.0);
+        get_multiroot_seed<T, N>(ss, xi_seed, eta_seed);
+
+        T cand_inv_z = static_cast<T>(0.0);
+        T cand_xi = static_cast<T>(0.0);
+        T cand_eta = static_cast<T>(0.0);
+
+        if (solve_high_ord_newton_seeded<T, N, ITER_MAX>(
+                node_x, node_y, node_w,
+                pixel_x, pixel_y, x_offset, y_offset,
+                xi_seed, eta_seed,
+                cand_weights, cand_inv_z, cand_xi, cand_eta))
+        {
+            if (!found || cand_inv_z > best_inv_z) {
+                found = true;
+                best_inv_z = cand_inv_z;
+                xi_out = cand_xi;
+                eta_out = cand_eta;
+                #pragma unroll
+                for (int nn = 0; nn < N; ++nn) {
+                    weights_out[nn] = cand_weights[nn];
+                }
+            }
+        }
+    }
+
+    if (found) {
+        inv_z_out = best_inv_z;
+    }
+    return found;
 }
 
 } // namespace riley_gpu
