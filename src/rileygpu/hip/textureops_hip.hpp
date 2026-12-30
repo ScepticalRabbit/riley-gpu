@@ -9,6 +9,8 @@
 
 #include <hip/hip_runtime.h>
 #include <math.h>
+#include <type_traits>
+#include "riley_hip.h"
 #include "lagomath_hip.hpp"
 
 namespace luca_gpu {
@@ -23,10 +25,22 @@ constexpr uint32_t TEX_SAMP_LANCZOS3 = 6;
 constexpr uint32_t TEX_SAMP_QUINTIC_BSPLINE = 7;
 constexpr uint32_t TEX_SAMP_LUT_LERP_BIT = 16;
 constexpr int TEX_LUT_SIZE = 1024;
+constexpr int TEX_LUT_4_LEN = 2 * TEX_LUT_SIZE + 1;
+constexpr int TEX_LUT_6_LEN = 3 * TEX_LUT_SIZE + 1;
+
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+__constant__ float g_tex_lut4_f32[4][TEX_LUT_4_LEN];
+__constant__ float g_tex_lut6_f32[2][TEX_LUT_6_LEN];
+#endif
+
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+__device__ double g_tex_lut4_f64[4][TEX_LUT_4_LEN];
+__device__ double g_tex_lut6_f64[2][TEX_LUT_6_LEN];
+#endif
 
 template <typename T>
-__device__ __forceinline__ T catmull_rom_weight(const T x) {
-    const T ax = lagomath_gpu::abs_val(x);
+__host__ __device__ __forceinline__ T catmull_rom_weight(const T x) {
+    const T ax = (x < static_cast<T>(0.0)) ? -x : x;
     if (ax <= static_cast<T>(1.0)) {
         return (static_cast<T>(1.5) * ax - static_cast<T>(2.5)) * ax * ax + static_cast<T>(1.0);
     }
@@ -38,8 +52,8 @@ __device__ __forceinline__ T catmull_rom_weight(const T x) {
 }
 
 template <typename T>
-__device__ __forceinline__ T mitchell_netravali_weight(const T x) {
-    const T r = lagomath_gpu::abs_val(x);
+__host__ __device__ __forceinline__ T mitchell_netravali_weight(const T x) {
+    const T r = (x < static_cast<T>(0.0)) ? -x : x;
     constexpr T B = static_cast<T>(1.0 / 3.0);
     constexpr T C = static_cast<T>(1.0 / 3.0);
     if (r < static_cast<T>(1.0)) {
@@ -61,8 +75,8 @@ __device__ __forceinline__ T mitchell_netravali_weight(const T x) {
 }
 
 template <typename T>
-__device__ __forceinline__ T cubic_bspline_weight(const T x) {
-    const T r = lagomath_gpu::abs_val(x);
+__host__ __device__ __forceinline__ T cubic_bspline_weight(const T x) {
+    const T r = (x < static_cast<T>(0.0)) ? -x : x;
     if (r < static_cast<T>(1.0)) {
         return (static_cast<T>(3.0) * r * r * r - static_cast<T>(6.0) * r * r +
                 static_cast<T>(4.0)) /
@@ -76,8 +90,8 @@ __device__ __forceinline__ T cubic_bspline_weight(const T x) {
 }
 
 template <typename T>
-__device__ __forceinline__ T lanczos_weight(const T x, const T a) {
-    const T ax = lagomath_gpu::abs_val(x);
+__host__ __device__ __forceinline__ T lanczos_weight(const T x, const T a) {
+    const T ax = (x < static_cast<T>(0.0)) ? -x : x;
     if (ax < static_cast<T>(1e-6)) {
         return static_cast<T>(1.0);
     }
@@ -91,8 +105,8 @@ __device__ __forceinline__ T lanczos_weight(const T x, const T a) {
 }
 
 template <typename T>
-__device__ __forceinline__ T quintic_bspline_weight(const T x) {
-    const T r = lagomath_gpu::abs_val(x);
+__host__ __device__ __forceinline__ T quintic_bspline_weight(const T x) {
+    const T r = (x < static_cast<T>(0.0)) ? -x : x;
     if (r >= static_cast<T>(3.0)) {
         return static_cast<T>(0.0);
     }
@@ -126,7 +140,7 @@ __device__ __forceinline__ T quintic_bspline_weight(const T x) {
 }
 
 template <typename T>
-__device__ __forceinline__ T eval_tex_kernel_weight(const uint32_t base_samp, const T x) {
+__host__ __device__ __forceinline__ T eval_tex_kernel_weight(const uint32_t base_samp, const T x) {
     switch (base_samp) {
         case TEX_SAMP_CATMULL_ROM:
             return catmull_rom_weight(x);
@@ -146,8 +160,90 @@ __device__ __forceinline__ T eval_tex_kernel_weight(const uint32_t base_samp, co
 }
 
 template <typename T>
+inline hipError_t ensure_tex_kernel_luts_initialized() {
+    static bool initialized = false;
+    if (initialized) {
+        return hipSuccess;
+    }
+    T h_lut4[4][TEX_LUT_4_LEN];
+    T h_lut6[2][TEX_LUT_6_LEN];
+    const T inv_size = static_cast<T>(1.0) / static_cast<T>(TEX_LUT_SIZE);
+    for (int kk = 0; kk < 4; ++kk) {
+        const uint32_t samp = static_cast<uint32_t>(TEX_SAMP_CATMULL_ROM + kk);
+        for (int ii = 0; ii < TEX_LUT_4_LEN; ++ii) {
+            h_lut4[kk][ii] = eval_tex_kernel_weight<T>(samp, static_cast<T>(ii) * inv_size);
+        }
+    }
+    for (int kk = 0; kk < 2; ++kk) {
+        const uint32_t samp = static_cast<uint32_t>(TEX_SAMP_LANCZOS3 + kk);
+        for (int ii = 0; ii < TEX_LUT_6_LEN; ++ii) {
+            h_lut6[kk][ii] = eval_tex_kernel_weight<T>(samp, static_cast<T>(ii) * inv_size);
+        }
+    }
+    hipError_t err = hipSuccess;
+    if constexpr (std::is_same<T, float>::value) {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+        err = hipMemcpyToSymbol(HIP_SYMBOL(g_tex_lut4_f32), h_lut4, sizeof(h_lut4));
+        if (err == hipSuccess) {
+            err = hipMemcpyToSymbol(HIP_SYMBOL(g_tex_lut6_f32), h_lut6, sizeof(h_lut6));
+        }
+#endif
+    } else {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+        err = hipMemcpyToSymbol(HIP_SYMBOL(g_tex_lut4_f64), h_lut4, sizeof(h_lut4));
+        if (err == hipSuccess) {
+            err = hipMemcpyToSymbol(HIP_SYMBOL(g_tex_lut6_f64), h_lut6, sizeof(h_lut6));
+        }
+#endif
+    }
+    if (err == hipSuccess) {
+        initialized = true;
+    }
+    return err;
+}
+
+template <typename T, int TAPS>
+__device__ __forceinline__ T load_tex_lut_entry(const uint32_t base_samp, const int32_t idx) {
+    if constexpr (TAPS == 4) {
+        const uint32_t tbl_idx = (base_samp >= TEX_SAMP_CATMULL_ROM &&
+                                  base_samp <= TEX_SAMP_LANCZOS2)
+            ? (base_samp - TEX_SAMP_CATMULL_ROM)
+            : 0u;
+        if constexpr (std::is_same<T, float>::value) {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+            return g_tex_lut4_f32[tbl_idx][idx];
+#else
+            return static_cast<T>(0.0);
+#endif
+        } else {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+            return g_tex_lut4_f64[tbl_idx][idx];
+#else
+            return static_cast<T>(0.0);
+#endif
+        }
+    } else {
+        const uint32_t tbl_idx = (base_samp == TEX_SAMP_QUINTIC_BSPLINE) ? 1u : 0u;
+        if constexpr (std::is_same<T, float>::value) {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+            return g_tex_lut6_f32[tbl_idx][idx];
+#else
+            return static_cast<T>(0.0);
+#endif
+        } else {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+            return g_tex_lut6_f64[tbl_idx][idx];
+#else
+            return static_cast<T>(0.0);
+#endif
+        }
+    }
+}
+
+template <typename T>
 __device__ __forceinline__ T fetch_texel_clamped(
-    const T *tex_data,
+    const void *tex_data,
+    const uint32_t tex_dtype,
     const uint32_t rows_num,
     const uint32_t cols_num,
     const uint32_t ch_idx,
@@ -163,11 +259,17 @@ __device__ __forceinline__ T fetch_texel_clamped(
         lagomath_gpu::min_val(col_i, static_cast<int32_t>(cols_num) - 1)
     );
     const size_t plane = static_cast<size_t>(rows_num) * static_cast<size_t>(cols_num);
-    return tex_data[
+    const size_t idx =
         static_cast<size_t>(ch_idx) * plane +
         static_cast<size_t>(r_clamped) * static_cast<size_t>(cols_num) +
-        static_cast<size_t>(c_clamped)
-    ];
+        static_cast<size_t>(c_clamped);
+    if (tex_dtype == RILEY_HIP_TEX_DTYPE_U8) {
+        return static_cast<T>(static_cast<const uint8_t *>(tex_data)[idx]);
+    }
+    if (tex_dtype == RILEY_HIP_TEX_DTYPE_U16) {
+        return static_cast<T>(static_cast<const uint16_t *>(tex_data)[idx]);
+    }
+    return static_cast<const T *>(tex_data)[idx];
 }
 
 template <typename T, int TAPS>
@@ -180,7 +282,6 @@ __device__ __forceinline__ void eval_convo_weights(
     constexpr int HALF_TAP = (TAPS / 2) - 1;
     if (use_lut_lerp) {
         const T lut_max = static_cast<T>(TEX_LUT_SIZE - 1);
-        const T lut_div = static_cast<T>(TEX_LUT_SIZE);
         const T s = frac * lut_max;
         const int32_t i0 = lagomath_gpu::max_val(
             static_cast<int32_t>(0),
@@ -188,13 +289,19 @@ __device__ __forceinline__ void eval_convo_weights(
         );
         const int32_t i1 = lagomath_gpu::min_val(i0 + 1, TEX_LUT_SIZE - 1);
         const T alpha = s - static_cast<T>(i0);
-        const T t0 = static_cast<T>(i0) / lut_div;
-        const T t1 = static_cast<T>(i1) / lut_div;
+        const T om_alpha = static_cast<T>(1.0) - alpha;
         #pragma unroll
         for (int kk = 0; kk < TAPS; ++kk) {
-            const T tap = static_cast<T>(kk - HALF_TAP);
-            w_out[kk] = eval_tex_kernel_weight(base_samp, tap - t0) * (static_cast<T>(1.0) - alpha) +
-                        eval_tex_kernel_weight(base_samp, tap - t1) * alpha;
+            const int tap = kk - HALF_TAP;
+            const int32_t idx0 = (tap <= 0)
+                ? ((-tap) * TEX_LUT_SIZE + i0)
+                : (tap * TEX_LUT_SIZE - i0);
+            const int32_t idx1 = (tap <= 0)
+                ? ((-tap) * TEX_LUT_SIZE + i1)
+                : (tap * TEX_LUT_SIZE - i1);
+            const T v0 = load_tex_lut_entry<T, TAPS>(base_samp, idx0);
+            const T v1 = load_tex_lut_entry<T, TAPS>(base_samp, idx1);
+            w_out[kk] = v0 * om_alpha + v1 * alpha;
         }
     } else {
         #pragma unroll
@@ -207,7 +314,8 @@ __device__ __forceinline__ void eval_convo_weights(
 
 template <typename T, int TAPS>
 __device__ __forceinline__ void sample_texture_convo(
-    const T *tex_data,
+    const void *tex_data,
+    const uint32_t tex_dtype,
     const uint32_t rows_num,
     const uint32_t cols_num,
     const uint32_t chans,
@@ -244,8 +352,9 @@ __device__ __forceinline__ void sample_texture_convo(
             T row_sum = static_cast<T>(0.0);
             #pragma unroll
             for (int ii = 0; ii < TAPS; ++ii) {
-                row_sum += wx[ii] * fetch_texel_clamped(
+                row_sum += wx[ii] * fetch_texel_clamped<T>(
                     tex_data,
+                    tex_dtype,
                     rows_num,
                     cols_num,
                     ch,
@@ -261,7 +370,8 @@ __device__ __forceinline__ void sample_texture_convo(
 
 template <typename T>
 __device__ __forceinline__ void sample_texture_2d(
-    const T *tex_data,
+    const void *tex_data,
+    const uint32_t tex_dtype,
     const uint32_t rows_num,
     const uint32_t cols_num,
     const uint32_t chans,
@@ -286,7 +396,9 @@ __device__ __forceinline__ void sample_texture_2d(
         const int32_t rx = static_cast<int32_t>(round(tex_x_f));
         const int32_t ry = static_cast<int32_t>(round(tex_y_f));
         for (uint32_t ch = 0; ch < chans; ++ch) {
-            out_vals[ch] = fetch_texel_clamped(tex_data, rows_num, cols_num, ch, ry, rx);
+            out_vals[ch] = fetch_texel_clamped<T>(
+                tex_data, tex_dtype, rows_num, cols_num, ch, ry, rx
+            );
         }
         return;
     }
@@ -295,10 +407,18 @@ __device__ __forceinline__ void sample_texture_2d(
         const T om_fx = static_cast<T>(1.0) - fx;
         const T om_fy = static_cast<T>(1.0) - fy;
         for (uint32_t ch = 0; ch < chans; ++ch) {
-            const T v00 = fetch_texel_clamped(tex_data, rows_num, cols_num, ch, tex_y_i, tex_x_i);
-            const T v10 = fetch_texel_clamped(tex_data, rows_num, cols_num, ch, tex_y_i, tex_x_i + 1);
-            const T v01 = fetch_texel_clamped(tex_data, rows_num, cols_num, ch, tex_y_i + 1, tex_x_i);
-            const T v11 = fetch_texel_clamped(tex_data, rows_num, cols_num, ch, tex_y_i + 1, tex_x_i + 1);
+            const T v00 = fetch_texel_clamped<T>(
+                tex_data, tex_dtype, rows_num, cols_num, ch, tex_y_i, tex_x_i
+            );
+            const T v10 = fetch_texel_clamped<T>(
+                tex_data, tex_dtype, rows_num, cols_num, ch, tex_y_i, tex_x_i + 1
+            );
+            const T v01 = fetch_texel_clamped<T>(
+                tex_data, tex_dtype, rows_num, cols_num, ch, tex_y_i + 1, tex_x_i
+            );
+            const T v11 = fetch_texel_clamped<T>(
+                tex_data, tex_dtype, rows_num, cols_num, ch, tex_y_i + 1, tex_x_i + 1
+            );
             out_vals[ch] =
                 om_fy * (om_fx * v00 + fx * v10) +
                 fy * (om_fx * v01 + fx * v11);
@@ -308,14 +428,14 @@ __device__ __forceinline__ void sample_texture_2d(
 
     if (base_samp == TEX_SAMP_LANCZOS3 || base_samp == TEX_SAMP_QUINTIC_BSPLINE) {
         sample_texture_convo<T, 6>(
-            tex_data, rows_num, cols_num, chans, base_samp, use_lut_lerp,
+            tex_data, tex_dtype, rows_num, cols_num, chans, base_samp, use_lut_lerp,
             tex_x_i, tex_y_i, fx, fy, out_vals
         );
         return;
     }
 
     sample_texture_convo<T, 4>(
-        tex_data, rows_num, cols_num, chans, base_samp, use_lut_lerp,
+        tex_data, tex_dtype, rows_num, cols_num, chans, base_samp, use_lut_lerp,
         tex_x_i, tex_y_i, fx, fy, out_vals
     );
 }

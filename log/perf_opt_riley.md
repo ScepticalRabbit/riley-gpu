@@ -1,6 +1,6 @@
 # Riley GPU — Performance Analysis & Optimisation Roadmap
 
-**Current Status**: **Tier 0 complete** (`f64` and `f32` GPU vs CPU 1T baselines recorded in `out/perf_opt_baseline_t0/` and `out/perf_opt_baseline_t0_f32/`; `zig fmt --check .` and `zig build test-verif-basic` passing). **Next up: Tier 1.**
+**Current Status**: **Tier 1 complete** (`f32` Tier 1 results recorded in `out/perf_opt_t1_f32/`; `zig fmt --check .`, `zig build test-verif-basic -Dprecision=f32`, and `zig build test-full -Dprecision=f32 -Doptimize=ReleaseSafe` passing). **Next up: Tier 2.**
 
 **Current Focus**: `bench1_fullraster` (raster engine throughput) and `bench2_geom` (geometry + dense-mesh raster throughput) on **AMD Ryzen 7 8845HS** + **Radeon 780M** (`gfx1103`, RDNA3 APU, 12 CUs, 2 SIMDs/CU, wave32, 2700 MHz max clock, 32 KB L1 / 2 MB L2, shared system memory).
 
@@ -134,31 +134,100 @@ Establish clean, non-distorting measurements for `bench1_fullraster` and `bench2
 
 ## 3. Tier 1 — Easy-Win No-Brainers (High Impact, Low Effort)
 
-- [ ] **Fix per-frame CPU `u8 -> f64` texture allocation/conversion & cache-busting H2D re-upload (~22 ms/frame win on `bench1_fullraster` `tex8_grey`)**
-  - Stop allocating and converting `tex_f` in `applyTexDesc` / `packUvCoords` on every frame (`src/rileygpu/zig/rileygpu.zig`).
-  - Upload static textures and UVs once (or key the device cache off the caller's original slice pointer) with zero per-frame host allocation.
-- [ ] **Store `u8` / `u16` textures natively on GPU instead of `f64` (8× / 4× less VRAM & cache traffic)**
-  - Keep external `u8`/`u16` storage intact across the boundary and cast to `T` inside `fetch_texel_clamped()`. Cuts H2D transfer size and L1/L2 texture cache footprint by 8× for `tex8_grey`.
-- [ ] **Upgrade `hipcc` from `-O2` to `-O3` and add `__launch_bounds__(256)`**
-  - Update `build.zig` to `-O3`.
-  - Add `__launch_bounds__(256)` to `raster_tiles_kernel` and `calc_elem_bounds_kernel` (blocks are 16×16 = 256 threads, not 1024). Measure VGPR/scratch change via `llvm-readelf --notes`.
-- [ ] **Eliminate the triple-nested pixel copy in `rileygpu.zig`**
-  - Replace the per-pixel `out_arr.set(...)` loop in `rasterAdvancedIntoGPU` with a contiguous `@memcpy` (or `hipMemcpy` D2H directly into `images_arr.slice` for the active frame).
-- [ ] **Eliminate per-frame host heap allocations (`HostBuffer` `calloc`/`free`) in `riley_hip.hip`**
-  - Reuse persistent host buffers (`h_views`, `h_bounds_ptrs`, `h_counts`, `h_offsets`) inside `PersistentSceneState` instead of allocating and freeing them on every frame.
-- [ ] **Fix `use_lut_lerp` in `textureops_hip.hpp` to use a real `__constant__` LUT**
-  - Currently `eval_convo_weights` calls `eval_tex_kernel_weight` *twice* per tap (making `lut_lerp` slower than `direct` in `bench1_fullraster`). Replace with a real precomputed 1024-entry `__constant__` table and A/B test both speed and accuracy against `direct`.
-- [ ] **Move `CameraDeviceParams<T>` (~1.1 KB) out of by-value kernel arguments**
-  - Pass via `__constant__` memory or a device pointer (splitting out optional distortion coefficients) to cut kernel argument and SGPR pressure.
-- [ ] **Remove wasted `sqrt()` in single-root Newton & redundant divisions in `tri3` (`geometrykernels_hip.hpp`, `shaderkernels_hip.hpp`)**
-  - Gate `norm_resid_out = sqrt(resid_sq) / w_abs` behind `constexpr bool NEED_NORM_RESID` so single-root `bench1_fullraster` / `bench2_geom` never pay an `f64` `sqrt` + divide on every hit.
-  - Eliminate the ~11 per-pixel divisions in `tri3_nodal_grey` (`solve_tri3_hyperb` computes `1/area`, `1/z[0..2]`, `1/inv_z`, `w1/z1`, `w2/z2`, and `RILEY_HIP_SHADER_NODAL` divides by `z[0..2]` and `inv_z` again): store `1/z` once in `transform_world_to_raster` (or compute `w_over_z = w * inv_z` once) and skip unused `xi`/`eta` when not needed.
-- [ ] **Guard `f64` vs `f32` kernel instantiation in `riley_hip.hip` via `build.zig`**
-  - Pass `-DRILEY_HIP_PRECISION_F64=1/0` so `hipcc` only compiles the requested precision, halving build times during optimisation iterations.
-- [ ] **Compact `SingleRootHullDevice` (`1,352 B/elem` → `~135 MB` for 100k elems = `13.3 ms` `hipMalloc` on `bench2_geom`)**
-  - `SingleRootHullDevice<double>` embeds `tris[8]` × `168 B` = `1,352 B/elem` even for `quad4` (2 tris) or `tri6` (4 tris), and stores redundant `x[3], y[3], xi[3], eta[3]` alongside `edges[3]` even when `seed_mode == centroid` and `edge_fun_mode == pre_calc`. Compacting the hull representation slashes both the `13.3 ms` allocation and global memory traffic in `calc_elem_bounds_kernel` + `raster_tiles_kernel`.
-- [ ] **Make all per-frame `hipMemset` / `hipMemcpy` calls stream-ordered (`*Async` on `stream`)**
-  - Avoid implicit stream-0 sync stalls when running on `state->cu_stream`.
+- [x] **Fix per-frame CPU `u8 -> f64` texture allocation/conversion & cache-busting H2D re-upload (~22 ms/frame win on `bench1_fullraster` `tex8_grey`)**
+  - Stopped allocating and converting `tex_f` in `applyTexDesc` / `applyTexMultiDesc` and zero-copy contiguous `.elemental` UVs in `packUvCoords` (`src/rileygpu/zig/rileygpu.zig`).
+  - Device cache keys off caller's `(host_ptr, bytes, tex_dtype)` with zero per-frame host allocation.
+- [x] **Store `u8` / `u16` textures natively on GPU instead of `f64` (8× / 4× less VRAM & cache traffic)**
+  - Added `RILEY_HIP_TEX_DTYPE_{FLOAT,U8,U16}` and `const void *tex_data` across `riley_hip.h`, `hip_backend.zig`, `riley_hip.hip`, `shaderpipe_hip.hpp`, `shaderkernels_hip.hpp`, and `textureops_hip.hpp`, casting to `T` inside `fetch_texel_clamped()`.
+- [x] **Upgrade `hipcc` from `-O2` to `-O3` and add `__launch_bounds__(256)`**
+  - Updated `build.zig` to `-O3`.
+  - Added `__launch_bounds__(256)` to `deform_and_transform_nodes_kernel`, `calc_elem_bounds_kernel` (VGPRs 128→252, scratch dropped to `160 B/lane`, `bench2_geom` high-order geom 1.40× faster), `raster_subpx_stripe_kernel`, and `raster_tile_local_subpx_kernel`.
+  - **A/B finding on `raster_tiles_kernel`**: `__launch_bounds__(256)` doubled VGPRs (128→256, halving wave occupancy) and regressed `bench2_geom` high-order raster from `40–42 ms` to `62–68 ms`. Kept `raster_tiles_kernel` without `__launch_bounds__(256)` until Tier 2 eliminates its `1,744 B/lane` scratch spill.
+- [x] **Eliminate the triple-nested pixel copy in `rileygpu.zig`**
+  - `rasterAdvancedIntoGPU` now D2H-transfers directly into `images_arr.slice` when contiguous and `!use_overlap`, with `@memcpy` fallback otherwise.
+- [x] **Eliminate per-frame host heap allocations (`HostBuffer` `calloc`/`free`) in `riley_hip.hip`**
+  - Reused persistent `h_views`, `h_bounds_ptrs`, `h_counts`, and `h_offsets` inside `PersistentSceneState`.
+- [x] **Fix `use_lut_lerp` in `textureops_hip.hpp` to use a real `__constant__` LUT**
+  - Replaced double `eval_tex_kernel_weight` calls with symmetric 1D `__constant__` (`f32`) / `__device__` (`f64`) tables (`2049` entries/4-tap, `3073` entries/6-tap) initialized once via `hipMemcpyToSymbol`. `lut_lerp` is now consistently faster than `direct`.
+- [x] **Move `CameraDeviceParams<T>` (~1.1 KB) out of by-value kernel arguments**
+  - Stored in `__constant__` memory (`luca_gpu::g_cam_f32` / `g_cam_f64`) updated once per frame via `hipMemcpyToSymbolAsync`.
+- [x] **Remove wasted `sqrt()` in single-root Newton & redundant divisions in `tri3` (`geometrykernels_hip.hpp`, `shaderkernels_hip.hpp`)**
+  - Gated `norm_resid_out = sqrt(resid_sq) / w_abs` behind `constexpr bool NEED_NORM_RESID` (`false` for single-root).
+  - Reused perspective-corrected `(1 - xi - eta, xi, eta)` weights in `tri3` nodal/UV/world-coord shaders, eliminating redundant per-pixel divisions and `coords_proj_xyz` loads.
+- [x] **Guard `f64` vs `f32` kernel instantiation in `riley_hip.hip` via `build.zig`**
+  - Passed `-DRILEY_HIP_PRECISION_F64=1/0` from `build.zig` to compile only the requested precision's scene/raster kernels.
+- [x] **Compact `SingleRootHullDevice` (`1,352 B/elem` → `148 B/elem` in `f64`, `680 B` → `76 B` in `f32`)**
+  - Replaced `tris[8]` (`SingleRootHullTri` with duplicated vertices, compile-time `xi/eta`, and `edges[3]`) with `{ valid, nh, cx, cy, hx[8], hy[8] }` (~9× smaller).
+- [x] **Make all per-frame `hipMemset` / `hipMemcpy` calls stream-ordered (`*Async` on `stream`)**
+  - Switched per-frame `hipMemset`/`hipMemcpy` in `run_scene_raster_frame` and `ensure_cached_*_upload` to `*Async` on `stream`.
+
+### 3.1 Tier 1 Results (`out/perf_opt_t1_f32`, `f32`, `ReleaseFast`, median of 15 runs + 1 warmup)
+
+#### Table 1 — GPU vs CPU 1T (`f32`) **Including Host-to-Device (H2D) Transfer** (True E2E)
+
+**`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
+
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | CPU 1T E2E (ms) | CPU 1T E2E TP (MPx/s) | GPU vs CPU 1T |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 9.15 | 174.80 | 6.11 | 261.97 | **0.67x** |
+| `tri3_tex8_catmull_direct` | 14.52 | 110.23 | 19.35 | 82.71 | **1.33x** |
+| `tri3_tex8_catmull_lut_lerp` | 11.52 | 138.90 | 33.45 | 47.83 | **2.90x** |
+| `tri6_nodal_grey` | 6.23 | 256.86 | 27.23 | 58.76 | **4.37x** |
+| `tri6_tex8_catmull_direct` | 13.32 | 120.13 | 40.20 | 39.80 | **3.02x** |
+| `tri6_tex8_catmull_lut_lerp` | 13.20 | 121.19 | 50.20 | 31.87 | **3.80x** |
+| `quad4_nodal_grey` | 5.51 | 290.31 | 19.94 | 80.24 | **3.62x** |
+| `quad4_tex8_catmull_direct` | 11.79 | 135.76 | 32.79 | 48.79 | **2.78x** |
+| `quad4_tex8_catmull_lut_lerp` | 10.85 | 147.41 | 42.21 | 37.91 | **3.89x** |
+| `quad8_nodal_grey` | 6.02 | 265.71 | 30.02 | 53.30 | **4.98x** |
+| `quad8_tex8_catmull_direct` | 13.11 | 122.01 | 43.41 | 36.86 | **3.31x** |
+| `quad8_tex8_catmull_lut_lerp` | 12.80 | 124.99 | 53.37 | 29.98 | **4.17x** |
+| `quad9_nodal_grey` | 6.04 | 264.85 | 26.80 | 59.69 | **4.44x** |
+| `quad9_tex8_catmull_direct` | 15.97 | 100.20 | 40.26 | 39.74 | **2.52x** |
+| `quad9_tex8_catmull_lut_lerp` | 13.01 | 122.98 | 49.77 | 32.15 | **3.83x** |
+
+**`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
+
+| Case | GPU E2E (ms) | GPU E2E TP (MPx/s) | GPU Geom TP (MElem/s) | CPU 1T E2E (ms) | CPU 1T E2E TP (MPx/s) | CPU 1T Geom TP (MElem/s) | GPU vs CPU 1T |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 25.49 | 62.77 | 3.94 | 33.90 | 47.20 | 2.96 | **1.33x** |
+| `tri6_nodal_grey` | 53.92 | 29.67 | 1.86 | 106.94 | 14.96 | 0.94 | **1.98x** |
+| `quad4_nodal_grey` | 33.03 | 48.44 | 3.02 | 76.13 | 21.02 | 1.31 | **2.30x** |
+| `quad8_nodal_grey` | 52.10 | 30.71 | 1.92 | 119.24 | 13.42 | 0.84 | **2.29x** |
+| `quad9_nodal_grey` | 53.43 | 29.94 | 1.87 | 122.06 | 13.11 | 0.82 | **2.28x** |
+
+#### Table 2 — GPU vs CPU 1T (`f32`) **Excluding Host-to-Device (H2D) Transfer**
+
+Note: `Excl Init H2D` subtracts one-time `GPU Setup H2D` (CSV column `E2E Excl Init H2D`); `Excl All H2D` subtracts both `GPU Setup H2D` and `GPU Frame H2D` (which includes first-frame `hipMalloc` for `d_sr_hulls` on `bench2_geom` and one-time texture upload on `bench1_fullraster`).
+
+**`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
+
+| Case | Excl Init H2D (ms) | Excl Init H2D TP (MPx/s) | Excl All H2D (ms) | Excl All H2D TP (MPx/s) | CPU 1T E2E (ms) | vs CPU (Excl Init H2D) | vs CPU (Excl All H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 9.07 | 176.48 | 9.07 | 176.46 | 6.11 | **0.67x** | **0.67x** |
+| `tri3_tex8_catmull_direct` | 14.43 | 110.92 | 13.93 | 114.85 | 19.35 | **1.34x** | **1.39x** |
+| `tri3_tex8_catmull_lut_lerp` | 11.46 | 139.63 | 10.93 | 146.44 | 33.45 | **2.92x** | **3.06x** |
+| `tri6_nodal_grey` | 6.14 | 260.61 | 6.13 | 260.82 | 27.23 | **4.44x** | **4.44x** |
+| `tri6_tex8_catmull_direct` | 13.23 | 120.92 | 12.73 | 125.67 | 40.20 | **3.04x** | **3.16x** |
+| `tri6_tex8_catmull_lut_lerp` | 13.13 | 121.86 | 12.65 | 126.53 | 50.20 | **3.82x** | **3.97x** |
+| `quad4_nodal_grey` | 5.45 | 293.69 | 5.42 | 295.40 | 19.94 | **3.66x** | **3.68x** |
+| `quad4_tex8_catmull_direct` | 11.70 | 136.79 | 11.22 | 142.60 | 32.79 | **2.80x** | **2.92x** |
+| `quad4_tex8_catmull_lut_lerp` | 10.77 | 148.63 | 10.28 | 155.62 | 42.21 | **3.92x** | **4.11x** |
+| `quad8_nodal_grey` | 5.94 | 269.45 | 5.93 | 269.93 | 30.02 | **5.06x** | **5.06x** |
+| `quad8_tex8_catmull_direct` | 13.07 | 122.40 | 12.55 | 127.54 | 43.41 | **3.32x** | **3.46x** |
+| `quad8_tex8_catmull_lut_lerp` | 12.74 | 125.58 | 12.24 | 130.74 | 53.37 | **4.19x** | **4.36x** |
+| `quad9_nodal_grey` | 5.95 | 268.81 | 5.95 | 269.00 | 26.80 | **4.50x** | **4.51x** |
+| `quad9_tex8_catmull_direct` | 15.88 | 100.76 | 15.39 | 103.97 | 40.26 | **2.54x** | **2.62x** |
+| `quad9_tex8_catmull_lut_lerp` | 12.92 | 123.84 | 12.41 | 128.88 | 49.77 | **3.85x** | **4.01x** |
+
+**`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
+
+| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl Init Geom TP (MElem/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | CPU 1T E2E (ms) | vs CPU (Excl Init H2D) | vs CPU (Excl All H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 25.22 | 63.45 | 3.98 | 25.21 | 63.46 | 33.90 | **1.34x** | **1.34x** |
+| `tri6_nodal_grey` | 51.84 | 30.87 | 1.94 | 47.52 | 33.67 | 106.94 | **2.06x** | **2.25x** |
+| `quad4_nodal_grey` | 32.76 | 48.84 | 3.05 | 28.42 | 56.29 | 76.13 | **2.32x** | **2.68x** |
+| `quad8_nodal_grey` | 49.87 | 32.09 | 2.00 | 45.36 | 35.27 | 119.24 | **2.39x** | **2.63x** |
+| `quad9_nodal_grey` | 51.18 | 31.26 | 1.95 | 46.70 | 34.26 | 122.06 | **2.38x** | **2.61x** |
 
 ---
 

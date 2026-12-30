@@ -34,8 +34,7 @@ struct ElemBoundsDevice {
 };
 
 template <typename T>
-__global__ void deform_and_transform_nodes_kernel(
-    const luca_gpu::CameraDeviceParams<T> camera,
+__global__ __launch_bounds__(256) void deform_and_transform_nodes_kernel(
     const uint32_t mesh_type,
     const uint32_t nodes_num,
     const T *coords_ref_xyz,
@@ -43,6 +42,7 @@ __global__ void deform_and_transform_nodes_kernel(
     T *coords_def_xyz,
     T *coords_proj_xyz
 ) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t node_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (node_idx >= nodes_num) {
         return;
@@ -78,8 +78,7 @@ __global__ void deform_and_transform_nodes_kernel(
 }
 
 template <typename T>
-__global__ void calc_elem_bounds_kernel(
-    const luca_gpu::CameraDeviceParams<T> camera,
+__global__ __launch_bounds__(256) void calc_elem_bounds_kernel(
     const uint32_t mesh_type,
     const uint32_t elems_num,
     const uint32_t nodes_per_elem,
@@ -92,6 +91,7 @@ __global__ void calc_elem_bounds_kernel(
     MultiRootLeavesDevice<T> *mr_leaves_out,
     Tri3OptPrecalcDevice<T> *tri3opt_pre_out
 ) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (elem_idx >= elems_num) {
         return;

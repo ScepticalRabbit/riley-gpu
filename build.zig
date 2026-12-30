@@ -93,7 +93,7 @@ pub fn build(b: *std.Build) void {
     const compile_hip = b.addSystemCommand(&.{
         hipcc,
         "-c",
-        "-O2",
+        "-O3",
         "-std=c++17",
         "-x",
         "hip",
@@ -101,6 +101,10 @@ pub fn build(b: *std.Build) void {
         "-MF",
     });
     _ = compile_hip.addDepFileOutputArg("riley_hip.d");
+    const precision_f64_def: []const u8 = if (precision_opt == .f64)
+        "-DRILEY_HIP_PRECISION_F64=1"
+    else
+        "-DRILEY_HIP_PRECISION_F64=0";
     const newton_robust_def: []const u8 = if (newton_solver_opt == .robust)
         "-DRILEY_HIP_NEWTON_ROBUST=1"
     else
@@ -114,6 +118,7 @@ pub fn build(b: *std.Build) void {
         b.fmt("--offload-arch={s}", .{gpu_arch}),
         b.fmt("-I{s}", .{rocm_inc}),
         "-Isrc/rileygpu/hip",
+        precision_f64_def,
         newton_robust_def,
         tol_fast_def,
     });

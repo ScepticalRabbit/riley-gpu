@@ -120,22 +120,22 @@ __device__ __forceinline__ bool solve_tri3_hyperb(
     weights_out[1] = w1;
     weights_out[2] = w2;
 
-    const T inv_z =
-        w0 * (static_cast<T>(1.0) / node_z[0]) +
-        w1 * (static_cast<T>(1.0) / node_z[1]) +
-        w2 * (static_cast<T>(1.0) / node_z[2]);
+    const T wz0 = w0 / node_z[0];
+    const T wz1 = w1 / node_z[1];
+    const T wz2 = w2 / node_z[2];
+    const T inv_z = wz0 + wz1 + wz2;
     if (inv_z <= static_cast<T>(0.0)) {
         return false;
     }
 
     inv_z_out = inv_z;
     const T z_interp = static_cast<T>(1.0) / inv_z;
-    xi_out = (w1 / node_z[1]) * z_interp;
-    eta_out = (w2 / node_z[2]) * z_interp;
+    xi_out = wz1 * z_interp;
+    eta_out = wz2 * z_interp;
     return true;
 }
 
-template <typename T, int N, int ITER_MAX>
+template <typename T, int N, int ITER_MAX, bool NEED_NORM_RESID = true>
 __device__ __forceinline__ bool solve_high_ord_newton_seeded(
     const T node_x[N],
     const T node_y[N],
@@ -251,7 +251,9 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
             inv_z_out = static_cast<T>(1.0) / interp_w;
             xi_out = xi;
             eta_out = eta;
-            norm_resid_out = sqrt(resid_sq) / w_abs;
+            if constexpr (NEED_NORM_RESID) {
+                norm_resid_out = sqrt(resid_sq) / w_abs;
+            }
             return true;
         }
 
@@ -318,7 +320,9 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
                 inv_z_out = static_cast<T>(1.0) / interp_w;
                 xi_out = xi;
                 eta_out = eta;
-                norm_resid_out = sqrt(resid_sq) / w_abs;
+                if constexpr (NEED_NORM_RESID) {
+                    norm_resid_out = sqrt(resid_sq) / w_abs;
+                }
                 return true;
             }
         }
@@ -378,7 +382,7 @@ __device__ __forceinline__ bool solve_high_ord_newton(
     T &eta_out
 ) {
     T norm_resid = static_cast<T>(0.0);
-    return solve_high_ord_newton_seeded<T, N, ITER_MAX>(
+    return solve_high_ord_newton_seeded<T, N, ITER_MAX, false>(
         node_x, node_y, node_w,
         pixel_x, pixel_y, x_offset, y_offset,
         xi_seed, eta_seed,

@@ -48,6 +48,11 @@ extern "C" {
 #define RILEY_HIP_UV_PER_NODE 0
 #define RILEY_HIP_UV_PER_ELEM_NODE 1
 
+// Texture storage dtype tags
+#define RILEY_HIP_TEX_DTYPE_FLOAT 0
+#define RILEY_HIP_TEX_DTYPE_U8 1
+#define RILEY_HIP_TEX_DTYPE_U16 2
+
 // Texture sampler base tags (+ RILEY_HIP_TEX_LUT_LERP_BIT for LUT lerp)
 #define RILEY_HIP_TEX_SAMP_NEAREST 0
 #define RILEY_HIP_TEX_SAMP_LINEAR 1
@@ -279,9 +284,10 @@ typedef struct RileyHipShaderSourceF64 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     const double *shader_field;
     const double *uv_coords;
-    const double *tex_data;
+    const void *tex_data;
     double shader_const_val;
     double shader_linear_coeffs[3];
     double shader_extra_params[18];
@@ -302,9 +308,10 @@ typedef struct RileyHipShaderSourceF32 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     const float *shader_field;
     const float *uv_coords;
-    const float *tex_data;
+    const void *tex_data;
     float shader_const_val;
     float shader_linear_coeffs[3];
     float shader_extra_params[18];
@@ -448,6 +455,7 @@ typedef struct RileyHipMeshF64 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     uint32_t normal_groups_num;
     const double *coords_xyz;
     const double *disp_frame_xyz;
@@ -456,7 +464,7 @@ typedef struct RileyHipMeshF64 {
     const double *shader_field;
     const double *uv_coords;
     const double *normals_xyz;
-    const double *tex_data;
+    const void *tex_data;
     double shader_const_val;
     double shader_linear_coeffs[3];
     double shader_extra_params[18];
@@ -483,6 +491,7 @@ typedef struct RileyHipMeshF32 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     uint32_t normal_groups_num;
     const float *coords_xyz;
     const float *disp_frame_xyz;
@@ -491,7 +500,7 @@ typedef struct RileyHipMeshF32 {
     const float *shader_field;
     const float *uv_coords;
     const float *normals_xyz;
-    const float *tex_data;
+    const void *tex_data;
     float shader_const_val;
     float shader_linear_coeffs[3];
     float shader_extra_params[18];

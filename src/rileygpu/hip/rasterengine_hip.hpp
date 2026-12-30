@@ -377,7 +377,6 @@ __device__ __forceinline__ void shade_subpixel(
 
 template <typename T>
 __global__ void raster_tiles_kernel(
-    const luca_gpu::CameraDeviceParams<T> camera,
     const uint32_t tiles_x,
     const MeshDeviceView<T> *meshes,
     const ElemBoundsDevice<T> *const *mesh_bounds,
@@ -385,79 +384,86 @@ __global__ void raster_tiles_kernel(
     const TileElemRef *tile_elem_refs,
     T *image_out
 ) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t tile_x = blockIdx.x;
     const uint32_t tile_y = blockIdx.y;
-    const uint32_t px = tile_x * camera.tile_size + threadIdx.x;
-    const uint32_t py = tile_y * camera.tile_size + threadIdx.y;
-
-    if (px >= camera.pixels_num_x || py >= camera.pixels_num_y) {
-        return;
-    }
-
     const uint32_t tile_id = tile_y * tiles_x + tile_x;
     const uint32_t list_start = tile_offsets[tile_id];
     const uint32_t list_end = tile_offsets[tile_id + 1];
 
     const size_t plane_stride =
         static_cast<size_t>(camera.pixels_num_x) * static_cast<size_t>(camera.pixels_num_y);
-    const size_t pixel_idx =
-        static_cast<size_t>(py) * static_cast<size_t>(camera.pixels_num_x) +
-        static_cast<size_t>(px);
     const uint32_t out_chans = (camera.out_channels > 0 && camera.out_channels <= 8)
         ? camera.out_channels
         : 1u;
 
-    if (list_start == list_end) {
-        for (uint32_t ch = 0; ch < out_chans; ++ch) {
-            image_out[static_cast<size_t>(ch) * plane_stride + pixel_idx] =
-                camera.background_value;
-        }
-        return;
-    }
-
     const uint32_t sub_samp = camera.sub_sample;
     const T sub_step = static_cast<T>(1.0) / static_cast<T>(sub_samp);
     const T half = static_cast<T>(0.5);
-
-    T pixel_accum[8];
-    for (uint32_t ch = 0; ch < out_chans; ++ch) {
-        pixel_accum[ch] = static_cast<T>(0.0);
-    }
-
-    for (uint32_t sy = 0; sy < sub_samp; ++sy) {
-        const T obs_y = static_cast<T>(py) + (static_cast<T>(sy) + half) * sub_step;
-        for (uint32_t sx = 0; sx < sub_samp; ++sx) {
-            const T obs_x = static_cast<T>(px) + (static_cast<T>(sx) + half) * sub_step;
-            T frag_vals[8];
-            shade_subpixel<T>(
-                camera,
-                meshes,
-                mesh_bounds,
-                tile_elem_refs,
-                list_start,
-                list_end,
-                obs_x,
-                obs_y,
-                out_chans,
-                frag_vals
-            );
-            for (uint32_t ch = 0; ch < out_chans; ++ch) {
-                pixel_accum[ch] += frag_vals[ch];
-            }
-        }
-    }
-
     const T inv_sub_total =
         static_cast<T>(1.0) / static_cast<T>(sub_samp * sub_samp);
-    for (uint32_t ch = 0; ch < out_chans; ++ch) {
-        image_out[static_cast<size_t>(ch) * plane_stride + pixel_idx] =
-            pixel_accum[ch] * inv_sub_total;
+
+    for (uint32_t local_y = threadIdx.y; local_y < camera.tile_size; local_y += blockDim.y) {
+        const uint32_t py = tile_y * camera.tile_size + local_y;
+        if (py >= camera.pixels_num_y) {
+            continue;
+        }
+        for (uint32_t local_x = threadIdx.x; local_x < camera.tile_size; local_x += blockDim.x) {
+            const uint32_t px = tile_x * camera.tile_size + local_x;
+            if (px >= camera.pixels_num_x) {
+                continue;
+            }
+
+            const size_t pixel_idx =
+                static_cast<size_t>(py) * static_cast<size_t>(camera.pixels_num_x) +
+                static_cast<size_t>(px);
+
+            if (list_start == list_end) {
+                for (uint32_t ch = 0; ch < out_chans; ++ch) {
+                    image_out[static_cast<size_t>(ch) * plane_stride + pixel_idx] =
+                        camera.background_value;
+                }
+                continue;
+            }
+
+            T pixel_accum[8];
+            for (uint32_t ch = 0; ch < out_chans; ++ch) {
+                pixel_accum[ch] = static_cast<T>(0.0);
+            }
+
+            for (uint32_t sy = 0; sy < sub_samp; ++sy) {
+                const T obs_y = static_cast<T>(py) + (static_cast<T>(sy) + half) * sub_step;
+                for (uint32_t sx = 0; sx < sub_samp; ++sx) {
+                    const T obs_x = static_cast<T>(px) + (static_cast<T>(sx) + half) * sub_step;
+                    T frag_vals[8];
+                    shade_subpixel<T>(
+                        camera,
+                        meshes,
+                        mesh_bounds,
+                        tile_elem_refs,
+                        list_start,
+                        list_end,
+                        obs_x,
+                        obs_y,
+                        out_chans,
+                        frag_vals
+                    );
+                    for (uint32_t ch = 0; ch < out_chans; ++ch) {
+                        pixel_accum[ch] += frag_vals[ch];
+                    }
+                }
+            }
+
+            for (uint32_t ch = 0; ch < out_chans; ++ch) {
+                image_out[static_cast<size_t>(ch) * plane_stride + pixel_idx] =
+                    pixel_accum[ch] * inv_sub_total;
+            }
+        }
     }
 }
 
 template <typename T>
-__global__ void raster_subpx_stripe_kernel(
-    const luca_gpu::CameraDeviceParams<T> camera,
+__global__ __launch_bounds__(256) void raster_subpx_stripe_kernel(
     const uint32_t tiles_x,
     const uint32_t pad_w_px,
     const uint32_t stripe_y_offset_px,
@@ -468,6 +474,7 @@ __global__ void raster_subpx_stripe_kernel(
     const TileElemRef *tile_elem_refs,
     T *subpx_out
 ) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t ppx = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t local_ppy = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -708,8 +715,7 @@ __global__ void psf_convolve_2d_downsample_kernel(
 // --------------------------------------------------------------------------------------
 
 template <typename T>
-__global__ void raster_tile_local_subpx_kernel(
-    const luca_gpu::CameraDeviceParams<T> camera,
+__global__ __launch_bounds__(256) void raster_tile_local_subpx_kernel(
     const uint32_t pad_tiles_x,
     const uint32_t pad_w_px,
     const uint32_t pad_h_px,
@@ -722,6 +728,7 @@ __global__ void raster_tile_local_subpx_kernel(
     const TileElemRef *tile_elem_refs,
     T *batch_subpx_out
 ) {
+    const luca_gpu::CameraDeviceParams<T> &camera = luca_gpu::get_const_camera<T>();
     const uint32_t local_ppx = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t local_ppy = blockIdx.y * blockDim.y + threadIdx.y;
     const uint32_t batch_idx = blockIdx.z;

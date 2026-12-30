@@ -24,9 +24,10 @@ struct ShaderSourceDevice {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     const T *shader_field;
     const T *uv_coords;
-    const T *tex_data;
+    const void *tex_data;
     T shader_const_val;
     T shader_linear_coeffs[3];
     T shader_extra_params[18];

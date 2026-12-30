@@ -8,6 +8,7 @@
 #define RILEY_LUCA_HIP_HPP
 
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include "lagomath_hip.hpp"
 #include "cameramodels_hip.hpp"
 
@@ -46,6 +47,27 @@ struct CameraDeviceParams {
     T world_to_cam_mat[16];
     DistortDeviceParams<T> distort;
 };
+
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+__constant__ CameraDeviceParams<float> g_cam_f32;
+#endif
+
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+__constant__ CameraDeviceParams<double> g_cam_f64;
+#endif
+
+template <typename T>
+__device__ __forceinline__ const CameraDeviceParams<T> &get_const_camera() {
+    if constexpr (std::is_same<T, float>::value) {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 0
+        return g_cam_f32;
+#endif
+    } else {
+#if !defined(RILEY_HIP_PRECISION_F64) || RILEY_HIP_PRECISION_F64 == 1
+        return g_cam_f64;
+#endif
+    }
+}
 
 template <typename T>
 __device__ __forceinline__ lagomath_gpu::Vec3<T> transform_world_to_raster(

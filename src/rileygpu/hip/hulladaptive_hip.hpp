@@ -43,19 +43,13 @@ struct HullEdge {
 };
 
 template <typename T>
-struct SingleRootHullTri {
-    T x[3];
-    T y[3];
-    T xi[3];
-    T eta[3];
-    HullEdge<T> edges[3];
-};
-
-template <typename T>
 struct SingleRootHullDevice {
     uint8_t valid;
-    uint8_t num_tris;
-    SingleRootHullTri<T> tris[8];
+    uint8_t nh;
+    T cx;
+    T cy;
+    T hx[8];
+    T hy[8];
 };
 
 template <typename T>
@@ -218,90 +212,31 @@ __device__ __forceinline__ void make_adaptive_tessellation(
     const T hull_y[8],
     SingleRootHullDevice<T> &out
 ) {
-    const T eps = hull_scal_inclusion_tol<T>();
     out.valid = 1;
-
     if constexpr (N == 4) {
-        out.num_tris = 2;
-        out.tris[0].x[0] = hull_x[0]; out.tris[0].x[1] = hull_x[1]; out.tris[0].x[2] = hull_x[2];
-        out.tris[0].y[0] = hull_y[0]; out.tris[0].y[1] = hull_y[1]; out.tris[0].y[2] = hull_y[2];
-        out.tris[0].xi[0] = static_cast<T>(-1.0);
-        out.tris[0].xi[1] = static_cast<T>(1.0);
-        out.tris[0].xi[2] = static_cast<T>(1.0);
-        out.tris[0].eta[0] = static_cast<T>(-1.0);
-        out.tris[0].eta[1] = static_cast<T>(-1.0);
-        out.tris[0].eta[2] = static_cast<T>(1.0);
-
-        out.tris[1].x[0] = hull_x[0]; out.tris[1].x[1] = hull_x[2]; out.tris[1].x[2] = hull_x[3];
-        out.tris[1].y[0] = hull_y[0]; out.tris[1].y[1] = hull_y[2]; out.tris[1].y[2] = hull_y[3];
-        out.tris[1].xi[0] = static_cast<T>(-1.0);
-        out.tris[1].xi[1] = static_cast<T>(1.0);
-        out.tris[1].xi[2] = static_cast<T>(-1.0);
-        out.tris[1].eta[0] = static_cast<T>(-1.0);
-        out.tris[1].eta[1] = static_cast<T>(1.0);
-        out.tris[1].eta[2] = static_cast<T>(1.0);
+        out.nh = 4;
+        out.cx = static_cast<T>(0.0);
+        out.cy = static_cast<T>(0.0);
+        #pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+            out.hx[ii] = hull_x[ii];
+            out.hy[ii] = hull_y[ii];
+        }
     } else {
         constexpr int NH = (N == 6) ? 6 : 8;
-        out.num_tris = NH;
-        const T tri6_xi[6] = {
-            static_cast<T>(0.0), static_cast<T>(0.5), static_cast<T>(1.0),
-            static_cast<T>(0.5), static_cast<T>(0.0), static_cast<T>(0.0)
-        };
-        const T tri6_eta[6] = {
-            static_cast<T>(0.0), static_cast<T>(0.0), static_cast<T>(0.0),
-            static_cast<T>(0.5), static_cast<T>(1.0), static_cast<T>(0.5)
-        };
-        const T quad_xi[8] = {
-            static_cast<T>(-1.0), static_cast<T>(0.0), static_cast<T>(1.0), static_cast<T>(1.0),
-            static_cast<T>(1.0), static_cast<T>(0.0), static_cast<T>(-1.0), static_cast<T>(-1.0)
-        };
-        const T quad_eta[8] = {
-            static_cast<T>(-1.0), static_cast<T>(-1.0), static_cast<T>(-1.0), static_cast<T>(0.0),
-            static_cast<T>(1.0), static_cast<T>(1.0), static_cast<T>(1.0), static_cast<T>(0.0)
-        };
-
-        const T *node_xi = (N == 6) ? tri6_xi : quad_xi;
-        const T *node_eta = (N == 6) ? tri6_eta : quad_eta;
-
+        out.nh = NH;
         T cx = static_cast<T>(0.0);
         T cy = static_cast<T>(0.0);
-        T c_xi = static_cast<T>(0.0);
-        T c_eta = static_cast<T>(0.0);
+        #pragma unroll
         for (int ii = 0; ii < NH; ++ii) {
+            out.hx[ii] = hull_x[ii];
+            out.hy[ii] = hull_y[ii];
             cx += hull_x[ii];
             cy += hull_y[ii];
-            c_xi += node_xi[ii];
-            c_eta += node_eta[ii];
         }
         const T inv_nh = static_cast<T>(1.0) / static_cast<T>(NH);
-        cx *= inv_nh;
-        cy *= inv_nh;
-        c_xi *= inv_nh;
-        c_eta *= inv_nh;
-
-        for (int ii = 0; ii < NH; ++ii) {
-            const int jj = (ii + 1) % NH;
-            out.tris[ii].x[0] = cx;
-            out.tris[ii].x[1] = hull_x[ii];
-            out.tris[ii].x[2] = hull_x[jj];
-            out.tris[ii].y[0] = cy;
-            out.tris[ii].y[1] = hull_y[ii];
-            out.tris[ii].y[2] = hull_y[jj];
-            out.tris[ii].xi[0] = c_xi;
-            out.tris[ii].xi[1] = node_xi[ii];
-            out.tris[ii].xi[2] = node_xi[jj];
-            out.tris[ii].eta[0] = c_eta;
-            out.tris[ii].eta[1] = node_eta[ii];
-            out.tris[ii].eta[2] = node_eta[jj];
-        }
-    }
-
-    for (uint8_t tt = 0; tt < out.num_tris; ++tt) {
-        SingleRootHullTri<T> &tri = out.tris[tt];
-        for (int ee = 0; ee < 3; ++ee) {
-            const int nxt = (ee + 1) % 3;
-            tri.edges[ee].init(tri.x[ee], tri.y[ee], tri.x[nxt], tri.y[nxt], eps);
-        }
+        out.cx = cx * inv_nh;
+        out.cy = cy * inv_nh;
     }
 }
 
@@ -315,38 +250,105 @@ __device__ __forceinline__ bool test_single_root_hull(
     T &seed_xi_out,
     T &seed_eta_out
 ) {
+    (void)edge_fun_mode;
     if (hull.valid == 0) {
         return true;
     }
     const T eps = hull_scal_inclusion_tol<T>();
-    for (uint8_t tt = 0; tt < hull.num_tris; ++tt) {
-        const SingleRootHullTri<T> &tri = hull.tris[tt];
-        bool in_tri = false;
-        if (edge_fun_mode == RILEY_HIP_EDGE_PRE_CALC) {
-            in_tri = (tri.edges[0].eval(px, py) >= static_cast<T>(0.0) &&
-                      tri.edges[1].eval(px, py) >= static_cast<T>(0.0) &&
-                      tri.edges[2].eval(px, py) >= static_cast<T>(0.0));
-        } else {
-            const T e0 = edge_fun_3(tri.x[0], tri.y[0], tri.x[1], tri.y[1], px, py);
-            const T e1 = edge_fun_3(tri.x[1], tri.y[1], tri.x[2], tri.y[2], px, py);
-            const T e2 = edge_fun_3(tri.x[2], tri.y[2], tri.x[0], tri.y[0], px, py);
-            in_tri = (e0 >= -eps && e1 >= -eps && e2 >= -eps);
-        }
-        if (in_tri) {
+    if (hull.nh == 4) {
+        const T x0 = hull.hx[0]; const T y0 = hull.hy[0];
+        const T x1 = hull.hx[1]; const T y1 = hull.hy[1];
+        const T x2 = hull.hx[2]; const T y2 = hull.hy[2];
+        const T e0 = edge_fun_3(x0, y0, x1, y1, px, py);
+        const T e1 = edge_fun_3(x1, y1, x2, y2, px, py);
+        const T e2 = edge_fun_3(x2, y2, x0, y0, px, py);
+        if (e0 >= -eps && e1 >= -eps && e2 >= -eps) {
             if (want_seed) {
-                const T e0 = edge_fun_3(tri.x[0], tri.y[0], tri.x[1], tri.y[1], px, py);
-                const T e1 = edge_fun_3(tri.x[1], tri.y[1], tri.x[2], tri.y[2], px, py);
-                const T e2 = edge_fun_3(tri.x[2], tri.y[2], tri.x[0], tri.y[0], px, py);
-                const T area = edge_fun_3(
-                    tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2]
-                );
+                const T area = edge_fun_3(x0, y0, x1, y1, x2, y2);
                 if (lagomath_gpu::abs_val(area) > TolParams<T>::PROJECTIVE_Z_MIN) {
                     const T inv_area = static_cast<T>(1.0) / area;
                     const T w0 = e1 * inv_area;
                     const T w1 = e2 * inv_area;
                     const T w2 = e0 * inv_area;
-                    seed_xi_out = w0 * tri.xi[0] + w1 * tri.xi[1] + w2 * tri.xi[2];
-                    seed_eta_out = w0 * tri.eta[0] + w1 * tri.eta[1] + w2 * tri.eta[2];
+                    seed_xi_out = -w0 + w1 + w2;
+                    seed_eta_out = -w0 - w1 + w2;
+                }
+            }
+            return true;
+        }
+        const T x3 = hull.hx[3]; const T y3 = hull.hy[3];
+        const T f0 = -e2;
+        const T f1 = edge_fun_3(x2, y2, x3, y3, px, py);
+        const T f2 = edge_fun_3(x3, y3, x0, y0, px, py);
+        if (f0 >= -eps && f1 >= -eps && f2 >= -eps) {
+            if (want_seed) {
+                const T area = edge_fun_3(x0, y0, x2, y2, x3, y3);
+                if (lagomath_gpu::abs_val(area) > TolParams<T>::PROJECTIVE_Z_MIN) {
+                    const T inv_area = static_cast<T>(1.0) / area;
+                    const T w0 = f1 * inv_area;
+                    const T w1 = f2 * inv_area;
+                    const T w2 = f0 * inv_area;
+                    seed_xi_out = -w0 + w1 - w2;
+                    seed_eta_out = -w0 + w1 + w2;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    const uint8_t nh = hull.nh;
+    const T cx = hull.cx;
+    const T cy = hull.cy;
+    for (uint8_t ii = 0; ii < nh; ++ii) {
+        const uint8_t jj = (ii + 1 < nh) ? (ii + 1) : 0u;
+        const T xi_pt = hull.hx[ii];
+        const T yi_pt = hull.hy[ii];
+        const T xj_pt = hull.hx[jj];
+        const T yj_pt = hull.hy[jj];
+        const T e0 = edge_fun_3(cx, cy, xi_pt, yi_pt, px, py);
+        if (e0 < -eps) {
+            continue;
+        }
+        const T e1 = edge_fun_3(xi_pt, yi_pt, xj_pt, yj_pt, px, py);
+        if (e1 < -eps) {
+            continue;
+        }
+        const T e2 = edge_fun_3(xj_pt, yj_pt, cx, cy, px, py);
+        if (e2 >= -eps) {
+            if (want_seed) {
+                const T area = edge_fun_3(cx, cy, xi_pt, yi_pt, xj_pt, yj_pt);
+                if (lagomath_gpu::abs_val(area) > TolParams<T>::PROJECTIVE_Z_MIN) {
+                    const T inv_area = static_cast<T>(1.0) / area;
+                    const T w0 = e1 * inv_area;
+                    const T w1 = e2 * inv_area;
+                    const T w2 = e0 * inv_area;
+                    if (nh == 6) {
+                        const T tri6_xi[6] = {
+                            static_cast<T>(0.0), static_cast<T>(0.5), static_cast<T>(1.0),
+                            static_cast<T>(0.5), static_cast<T>(0.0), static_cast<T>(0.0)
+                        };
+                        const T tri6_eta[6] = {
+                            static_cast<T>(0.0), static_cast<T>(0.0), static_cast<T>(0.0),
+                            static_cast<T>(0.5), static_cast<T>(1.0), static_cast<T>(0.5)
+                        };
+                        const T c_p = static_cast<T>(1.0) / static_cast<T>(3.0);
+                        seed_xi_out = w0 * c_p + w1 * tri6_xi[ii] + w2 * tri6_xi[jj];
+                        seed_eta_out = w0 * c_p + w1 * tri6_eta[ii] + w2 * tri6_eta[jj];
+                    } else {
+                        const T quad_xi[8] = {
+                            static_cast<T>(-1.0), static_cast<T>(0.0), static_cast<T>(1.0),
+                            static_cast<T>(1.0), static_cast<T>(1.0), static_cast<T>(0.0),
+                            static_cast<T>(-1.0), static_cast<T>(-1.0)
+                        };
+                        const T quad_eta[8] = {
+                            static_cast<T>(-1.0), static_cast<T>(-1.0), static_cast<T>(-1.0),
+                            static_cast<T>(0.0), static_cast<T>(1.0), static_cast<T>(1.0),
+                            static_cast<T>(1.0), static_cast<T>(0.0)
+                        };
+                        seed_xi_out = w1 * quad_xi[ii] + w2 * quad_xi[jj];
+                        seed_eta_out = w1 * quad_eta[ii] + w2 * quad_eta[jj];
+                    }
                 }
             }
             return true;

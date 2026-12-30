@@ -589,11 +589,25 @@ pub fn rasterAdvancedIntoGPU(
                 cam_mesh_count += 1;
             }
 
+            const is_contiguous_images = if (images_arr) |out_arr|
+                rows_num == out_arr.dims[3] and
+                    cols_num == out_arr.dims[4] and
+                    out_arr.strides[2] == plane_stride and
+                    out_arr.strides[3] == cols_num and
+                    out_arr.strides[4] == 1
+            else
+                false;
+            const direct_to_images = !use_overlap and is_contiguous_images;
+
             var save_slot_opt: ?*saveoverlap.SaveSlot = null;
             const frame_buf: []F = if (use_overlap) blk: {
                 const slot = try save_overlap.acquireSlot(user_io);
                 save_slot_opt = slot;
                 break :blk slot.buf[0..frame_elems];
+            } else if (direct_to_images) blk: {
+                const out_arr = images_arr.?;
+                const dst_base = cc * out_arr.strides[0] + ff * out_arr.strides[1];
+                break :blk out_arr.slice[dst_base .. dst_base + frame_elems];
             } else sync_frame_buf[0..frame_elems];
 
             var gpu_timing = hip_backend.FrameTimingGpu{};
@@ -608,12 +622,32 @@ pub fn rasterAdvancedIntoGPU(
             );
 
             if (images_arr) |out_arr| {
-                for (0..out_chans) |ch| {
-                    const plane_off = ch * plane_stride;
-                    for (0..rows_num) |rr| {
-                        for (0..cols_num) |col_idx| {
-                            const val = frame_buf[plane_off + rr * cols_num + col_idx];
-                            out_arr.set(&.{ cc, ff, ch, rr, col_idx }, val);
+                if (!direct_to_images) {
+                    const dst_base = cc * out_arr.strides[0] + ff * out_arr.strides[1];
+                    if (is_contiguous_images) {
+                        @memcpy(out_arr.slice[dst_base .. dst_base + frame_elems], frame_buf);
+                    } else if (out_arr.strides[4] == 1) {
+                        for (0..out_chans) |ch| {
+                            const src_ch = ch * plane_stride;
+                            const dst_ch = dst_base + ch * out_arr.strides[2];
+                            for (0..rows_num) |rr| {
+                                const src_row = src_ch + rr * cols_num;
+                                const dst_row = dst_ch + rr * out_arr.strides[3];
+                                @memcpy(
+                                    out_arr.slice[dst_row .. dst_row + cols_num],
+                                    frame_buf[src_row .. src_row + cols_num],
+                                );
+                            }
+                        }
+                    } else {
+                        for (0..out_chans) |ch| {
+                            const plane_off = ch * plane_stride;
+                            for (0..rows_num) |rr| {
+                                for (0..cols_num) |col_idx| {
+                                    const val = frame_buf[plane_off + rr * cols_num + col_idx];
+                                    out_arr.set(&.{ cc, ff, ch, rr, col_idx }, val);
+                                }
+                            }
                         }
                     }
                 }
@@ -848,6 +882,7 @@ fn meshDescToSource(desc: hip_backend.MeshGpuDesc) hip_backend.ShaderSourceGpuDe
         .tex_cols = desc.tex_cols,
         .tex_chans = desc.tex_chans,
         .tex_samp = desc.tex_samp,
+        .tex_dtype = desc.tex_dtype,
         .shader_field = desc.shader_field,
         .uv_coords = desc.uv_coords,
         .tex_data = desc.tex_data,
@@ -1229,16 +1264,27 @@ fn packUvCoords(
             desc.uv_coords = arr.slice;
         },
         .elemental => |arr| {
-            const packed_uvs = try scratch_alloc.alloc(F, elems_num * n_per_elem * 2);
-            for (0..elems_num) |ee| {
-                for (0..n_per_elem) |nn| {
-                    const dst = (ee * n_per_elem + nn) * 2;
-                    packed_uvs[dst + 0] = arr.get(&.{ ee, nn, 0 });
-                    packed_uvs[dst + 1] = arr.get(&.{ ee, nn, 1 });
-                }
-            }
             desc.uv_mode = hip_c.RILEY_HIP_UV_PER_ELEM_NODE;
-            desc.uv_coords = packed_uvs;
+            if (arr.dims.len == 3 and
+                arr.dims[0] == elems_num and
+                arr.dims[1] == n_per_elem and
+                arr.dims[2] == 2 and
+                arr.strides[0] == n_per_elem * 2 and
+                arr.strides[1] == 2 and
+                arr.strides[2] == 1)
+            {
+                desc.uv_coords = arr.slice;
+            } else {
+                const packed_uvs = try scratch_alloc.alloc(F, elems_num * n_per_elem * 2);
+                for (0..elems_num) |ee| {
+                    for (0..n_per_elem) |nn| {
+                        const dst = (ee * n_per_elem + nn) * 2;
+                        packed_uvs[dst + 0] = arr.get(&.{ ee, nn, 0 });
+                        packed_uvs[dst + 1] = arr.get(&.{ ee, nn, 1 });
+                    }
+                }
+                desc.uv_coords = packed_uvs;
+            }
         },
         .indexed => |indexed| {
             const packed_uvs = try scratch_alloc.alloc(F, elems_num * n_per_elem * 2);
@@ -1500,6 +1546,15 @@ fn applySpeckleDesc(
     desc.shader_extra_params[14] = @floatFromInt(grid.seed >> 16);
 }
 
+fn encodeTexDtype(comptime T: type) u32 {
+    return switch (T) {
+        u8 => hip_c.RILEY_HIP_TEX_DTYPE_U8,
+        u16 => hip_c.RILEY_HIP_TEX_DTYPE_U16,
+        F => hip_c.RILEY_HIP_TEX_DTYPE_FLOAT,
+        else => @compileError("Unsupported texture storage type"),
+    };
+}
+
 fn applyTexMultiDesc(
     comptime T: type,
     scratch_alloc: std.mem.Allocator,
@@ -1512,41 +1567,44 @@ fn applyTexMultiDesc(
     const channels = src.dims[0];
     const rows = tex_inp.tex.rows_num;
     const cols = tex_inp.tex.cols_num;
-    const float_tex = try luca.TexDataDyn(F).init(scratch_alloc, channels, rows, cols);
-
-    for (0..channels) |ch| {
-        for (0..rows) |rr| {
-            const src_start = src.subBase2(ch, rr);
-            const dst_start = float_tex.array.subBase2(ch, rr);
-            for (
-                src.slice[src_start..][0..cols],
-                float_tex.array.slice[dst_start..][0..cols],
-            ) |sample, *dst_val| {
-                dst_val.* = switch (@typeInfo(T)) {
-                    .int => @as(F, @floatFromInt(sample)),
-                    .float => @as(F, @floatCast(sample)),
-                    else => @compileError("Unsupported texture storage type"),
-                };
-            }
-        }
-    }
 
     const scale_params = luca.imageops.getScalingParamsTex(
-        F,
+        T,
         null,
-        &float_tex,
+        &tex_inp.tex,
         tex_inp.scaling,
     );
     const factors = luca.imageops.getScaleFactors(tex_inp.scaling, null, scale_params);
 
+    const is_contiguous =
+        src.strides[0] == rows * cols and
+        src.strides[1] == cols and
+        src.strides[2] == 1;
+
     desc.shader_kind = hip_c.RILEY_HIP_SHADER_TEXTURE;
     desc.shader_channels = @intCast(channels);
     try packUvCoords(scratch_alloc, mesh_inp, tex_inp.uvs, desc);
-    desc.tex_data = float_tex.array.slice;
+    if (is_contiguous) {
+        desc.tex_data = std.mem.sliceAsBytes(src.slice);
+    } else {
+        const packed_tex = try scratch_alloc.alloc(T, channels * rows * cols);
+        for (0..channels) |ch| {
+            for (0..rows) |rr| {
+                const src_start = src.subBase2(ch, rr);
+                const dst_start = (ch * rows + rr) * cols;
+                @memcpy(
+                    packed_tex[dst_start .. dst_start + cols],
+                    src.slice[src_start .. src_start + cols],
+                );
+            }
+        }
+        desc.tex_data = std.mem.sliceAsBytes(packed_tex);
+    }
     desc.tex_rows = @intCast(rows);
     desc.tex_cols = @intCast(cols);
     desc.tex_chans = @intCast(channels);
     desc.tex_samp = encodeTexSamp(tex_inp.samp_cfg);
+    desc.tex_dtype = encodeTexDtype(T);
     desc.shader_scale_mul = factors.mul;
     desc.shader_scale_add = factors.add;
     desc.shader_output_gain = tex_inp.output_gain;
@@ -1561,16 +1619,6 @@ fn applyTexDesc(
     tex_inp: luca.TexInput(luca.TexDataFix(T, CHANS)),
     desc: *hip_backend.MeshGpuDesc,
 ) !void {
-    const tex_len = tex_inp.tex.array.slice.len;
-    const tex_f = try scratch_alloc.alloc(F, tex_len);
-    for (tex_inp.tex.array.slice, 0..) |sample, ii| {
-        tex_f[ii] = switch (@typeInfo(T)) {
-            .int => @as(F, @floatFromInt(sample)),
-            .float => @as(F, @floatCast(sample)),
-            else => @compileError("Unsupported texture storage type"),
-        };
-    }
-
     const scale_params = luca.imageops.getScalingParamsTex(
         T,
         CHANS,
@@ -1582,11 +1630,12 @@ fn applyTexDesc(
     desc.shader_kind = hip_c.RILEY_HIP_SHADER_TEXTURE;
     desc.shader_channels = @intCast(CHANS);
     try packUvCoords(scratch_alloc, mesh_inp, tex_inp.uvs, desc);
-    desc.tex_data = tex_f;
+    desc.tex_data = std.mem.sliceAsBytes(tex_inp.tex.array.slice);
     desc.tex_rows = @intCast(tex_inp.tex.rows_num);
     desc.tex_cols = @intCast(tex_inp.tex.cols_num);
     desc.tex_chans = @intCast(CHANS);
     desc.tex_samp = encodeTexSamp(tex_inp.samp_cfg);
+    desc.tex_dtype = encodeTexDtype(T);
     desc.shader_scale_mul = factors.mul;
     desc.shader_scale_add = factors.add;
     desc.shader_output_gain = tex_inp.output_gain;

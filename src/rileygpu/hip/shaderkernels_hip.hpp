@@ -33,6 +33,7 @@ struct MeshDeviceView {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t tex_dtype;
     const T *coords_ref_xyz;
     const T *coords_def_xyz;
     const T *coords_proj_xyz;
@@ -40,7 +41,7 @@ struct MeshDeviceView {
     const T *shader_field;
     const T *uv_coords;
     const T *normals_xyz;
-    const T *tex_data;
+    const void *tex_data;
     T shader_const_val;
     T shader_linear_coeffs[3];
     T shader_extra_params[18];
@@ -71,7 +72,8 @@ __device__ __forceinline__ void interp_nodal_vec2(
     const uint32_t *elem_nodes,
     const bool is_tri3,
     const T weights[9],
-    const T inv_z,
+    const T xi,
+    const T eta,
     const T *src_xy,
     const uint32_t stride,
     T &out_0,
@@ -80,15 +82,13 @@ __device__ __forceinline__ void interp_nodal_vec2(
     T a0 = static_cast<T>(0.0);
     T a1 = static_cast<T>(0.0);
     if (is_tri3) {
+        const T pw[3] = { static_cast<T>(1.0) - xi - eta, xi, eta };
+        #pragma unroll
         for (uint32_t nn = 0; nn < 3; ++nn) {
             const uint32_t node_idx = elem_nodes[nn];
-            const T node_z = mesh.coords_proj_xyz[static_cast<size_t>(node_idx) * 3 + 2];
-            const T w_over_z = weights[nn] / node_z;
-            a0 += w_over_z * src_xy[static_cast<size_t>(node_idx) * stride + 0];
-            a1 += w_over_z * src_xy[static_cast<size_t>(node_idx) * stride + 1];
+            a0 += pw[nn] * src_xy[static_cast<size_t>(node_idx) * stride + 0];
+            a1 += pw[nn] * src_xy[static_cast<size_t>(node_idx) * stride + 1];
         }
-        a0 /= inv_z;
-        a1 /= inv_z;
     } else {
         for (uint32_t nn = 0; nn < mesh.nodes_per_elem; ++nn) {
             const uint32_t node_idx = elem_nodes[nn];
@@ -107,7 +107,8 @@ __device__ __forceinline__ void interp_uv_coords(
     const uint32_t *elem_nodes,
     const bool is_tri3,
     const T weights[9],
-    const T inv_z,
+    const T xi,
+    const T eta,
     T &out_u,
     T &out_v
 ) {
@@ -116,15 +117,12 @@ __device__ __forceinline__ void interp_uv_coords(
         T a0 = static_cast<T>(0.0);
         T a1 = static_cast<T>(0.0);
         if (is_tri3) {
+            const T pw[3] = { static_cast<T>(1.0) - xi - eta, xi, eta };
+            #pragma unroll
             for (uint32_t nn = 0; nn < 3; ++nn) {
-                const uint32_t node_idx = elem_nodes[nn];
-                const T node_z = mesh.coords_proj_xyz[static_cast<size_t>(node_idx) * 3 + 2];
-                const T w_over_z = weights[nn] / node_z;
-                a0 += w_over_z * mesh.uv_coords[(elem_base + nn) * 2 + 0];
-                a1 += w_over_z * mesh.uv_coords[(elem_base + nn) * 2 + 1];
+                a0 += pw[nn] * mesh.uv_coords[(elem_base + nn) * 2 + 0];
+                a1 += pw[nn] * mesh.uv_coords[(elem_base + nn) * 2 + 1];
             }
-            a0 /= inv_z;
-            a1 /= inv_z;
         } else {
             for (uint32_t nn = 0; nn < mesh.nodes_per_elem; ++nn) {
                 a0 += weights[nn] * mesh.uv_coords[(elem_base + nn) * 2 + 0];
@@ -135,7 +133,7 @@ __device__ __forceinline__ void interp_uv_coords(
         out_v = a1;
     } else {
         interp_nodal_vec2<T>(
-            mesh, elem_nodes, is_tri3, weights, inv_z, mesh.uv_coords, 2u, out_u, out_v
+            mesh, elem_nodes, is_tri3, weights, xi, eta, mesh.uv_coords, 2u, out_u, out_v
         );
     }
 }
@@ -193,13 +191,13 @@ __device__ __forceinline__ void eval_shader_source_direct(
         for (uint32_t ch = 0; ch < out_channels && ch < chans; ++ch) {
             T accum = static_cast<T>(0.0);
             if (is_tri3) {
+                const T pw[3] = { static_cast<T>(1.0) - xi - eta, xi, eta };
+                #pragma unroll
                 for (uint32_t nn = 0; nn < 3; ++nn) {
                     const uint32_t node_idx = elem_nodes[nn];
-                    const T node_z = mesh.coords_proj_xyz[static_cast<size_t>(node_idx) * 3 + 2];
                     const T f_val = mesh.shader_field[static_cast<size_t>(node_idx) * chans + ch];
-                    accum += weights[nn] * (f_val / node_z);
+                    accum += pw[nn] * f_val;
                 }
-                accum /= inv_z;
             } else {
                 for (uint32_t nn = 0; nn < nodes_per_elem; ++nn) {
                     const uint32_t node_idx = elem_nodes[nn];
@@ -217,11 +215,12 @@ __device__ __forceinline__ void eval_shader_source_direct(
         T u_val = xi;
         T v_val = eta;
         if (mesh.uv_coords != nullptr) {
-            interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, inv_z, u_val, v_val);
+            interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, xi, eta, u_val, v_val);
         }
         T sampled[8];
         luca_gpu::sample_texture_2d<T>(
             mesh.tex_data,
+            mesh.tex_dtype,
             mesh.tex_rows,
             mesh.tex_cols,
             mesh.tex_chans,
@@ -241,7 +240,7 @@ __device__ __forceinline__ void eval_shader_source_direct(
         T u_val = xi;
         T v_val = eta;
         if (mesh.uv_coords != nullptr) {
-            interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, inv_z, u_val, v_val);
+            interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, xi, eta, u_val, v_val);
         }
         const T raw = luca_gpu::eval_speckle_2d<T>(u_val, v_val, mesh.shader_extra_params);
         const T out_v = raw * mesh.shader_output_gain + mesh.shader_output_offset;
@@ -282,7 +281,7 @@ __device__ __forceinline__ void eval_shader_source_direct(
     T coord_0 = xi;
     T coord_1 = eta;
     if (mesh.coord_mode == RILEY_HIP_COORD_UV && mesh.uv_coords != nullptr) {
-        interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, inv_z, coord_0, coord_1);
+        interp_uv_coords<T>(mesh, elem_idx, elem_nodes, is_tri3, weights, xi, eta, coord_0, coord_1);
     } else if (mesh.coord_mode == RILEY_HIP_COORD_WORLD_REF ||
                mesh.coord_mode == RILEY_HIP_COORD_WORLD_DEF)
     {
@@ -291,7 +290,7 @@ __device__ __forceinline__ void eval_shader_source_direct(
             ? mesh.coords_def_xyz
             : mesh.coords_ref_xyz;
         interp_nodal_vec2<T>(
-            mesh, elem_nodes, is_tri3, weights, inv_z, src_xyz, 3u, coord_0, coord_1
+            mesh, elem_nodes, is_tri3, weights, xi, eta, src_xyz, 3u, coord_0, coord_1
         );
     }
 
@@ -469,6 +468,7 @@ __device__ __forceinline__ void shade_hit_fragment(
                 sub_mesh.tex_cols = src.tex_cols;
                 sub_mesh.tex_chans = src.tex_chans;
                 sub_mesh.tex_samp = src.tex_samp;
+                sub_mesh.tex_dtype = src.tex_dtype;
                 sub_mesh.shader_field = src.shader_field;
                 sub_mesh.uv_coords = src.uv_coords;
                 sub_mesh.tex_data = src.tex_data;
