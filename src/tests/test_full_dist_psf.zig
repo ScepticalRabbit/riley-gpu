@@ -148,6 +148,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
                     goldcmp.REL_TOL,
                     goldcmp.ABS_TOL,
                 );
+
+                // Verify tile_local PSF buffer mode matches gold on ssaa4 cases.
+                if (ssaa == 4 and std.mem.eql(u8, dc.tag, "none")) {
+                    const tile_opt = try rgpu.rasterGPU(
+                        aa,
+                        io,
+                        &.{cam},
+                        &.{mesh},
+                        .{
+                            .save_strategy = .memory,
+                            .advanced = .{ .raster = .{ .buffer_mode = .tile_local } },
+                        },
+                        null,
+                    );
+                    const tile_res = tile_opt orelse return error.NoResult;
+                    try goldcmp.compareFrameToGoldFimg(
+                        aa,
+                        io,
+                        &tile_res,
+                        0,
+                        0,
+                        0,
+                        1,
+                        gold_path,
+                        goldcmp.REL_TOL,
+                        goldcmp.ABS_TOL,
+                    );
+                }
             }
         }
     }

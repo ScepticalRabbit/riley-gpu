@@ -12,6 +12,7 @@ const testsuites = @import("dev_support/testsuites.zig");
 const oneelem = @import("tests/test_basic_oneelem.zig");
 const twoshapes = @import("tests/test_basic_twoshapes.zig");
 const featurezoo = @import("tests/test_basic_featurezoo.zig");
+const parity = @import("tests/test_basic_parity.zig");
 const F = maths.F;
 
 test "basic test suite" {
@@ -24,6 +25,7 @@ test "basic test suite" {
     try testsuites.runSuite("oneelem", allocator, io, oneelem.run);
     try testsuites.runSuite("twoshapes", allocator, io, twoshapes.run);
     try testsuites.runSuite("featurezoo", allocator, io, featurezoo.run);
+    try testsuites.runSuite("parity", allocator, io, parity.run);
 
     const end = std.Io.Clock.Timestamp.now(io, .awake);
     const elapsed_s = testsuites.durationToSeconds(start, end);

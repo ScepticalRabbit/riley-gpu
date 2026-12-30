@@ -20,6 +20,13 @@ struct CameraDeviceParams {
     uint32_t sub_sample;
     uint32_t tile_size;
     uint32_t solver_mode;
+    uint32_t hull_mode;
+    uint32_t hull_fallback;
+    uint32_t oneroot_edge_fun_mode;
+    uint32_t oneroot_seed_mode;
+    uint32_t multiroot_patch_cert;
+    uint32_t multiroot_edge_fun_mode;
+    uint32_t has_ideal_sensor_bounds;
     uint32_t out_channels;
     uint32_t psf_halo_px;
     T focal_px_x;
@@ -30,6 +37,12 @@ struct CameraDeviceParams {
     T principal_point_x;
     T principal_point_y;
     T background_value;
+    T distort_edge_spacing_px;
+    T nodal_bbox_padding_fraction;
+    T ideal_sensor_x_min;
+    T ideal_sensor_x_max;
+    T ideal_sensor_y_min;
+    T ideal_sensor_y_max;
     T world_to_cam_mat[16];
     DistortDeviceParams<T> distort;
 };

@@ -200,7 +200,8 @@ __device__ __forceinline__ uint32_t classify_elem_facing(
         if (c6 > hi) hi = c6;
         return classify_facing_range(lo, hi, margin);
     } else {
-        // Biquadratic (N == 8 or N == 9): exact corner & tangent-net Bernstein check.
+        // Exact biquadratic (N == 8 or N == 9) Bernstein perspective Jacobian determinant
+        // matching elemfacing.zig:classifyBiquadratic.
         const int tensor[3][3] = {
             { 0, 7, 3 },
             { 4, 8, 6 },
@@ -238,24 +239,114 @@ __device__ __forceinline__ uint32_t classify_elem_facing(
             return FACING_UNCERTAIN;
         }
 
-        // Check all 16 tangent cross-products against all 9 control points conservatively.
-        // If every (p[k] . (a[i][j] x b[u][v])) agrees with corner_sign, certify strictly;
-        // otherwise mark UNCERTAIN (which routes safely to multi-root).
+        // Fast interval check on component bounds (certifies nearly affine patches immediately).
+        double a_lo[3] = { a[0][0][0], a[0][0][1], a[0][0][2] };
+        double a_hi[3] = { a[0][0][0], a[0][0][1], a[0][0][2] };
         for (int ii = 0; ii < 2; ++ii) {
             for (int jj = 0; jj < 3; ++jj) {
-                for (int uu = 0; uu < 3; ++uu) {
-                    for (int vv = 0; vv < 2; ++vv) {
-                        vec3_cross_d(a[ii][jj], b[uu][vv], cr);
-                        for (int kk = 0; kk < 9; ++kk) {
-                            const double g = vec3_dot_d(pts[kk], cr);
-                            if (corner_sign == FACING_FRONT && g >= -margin) {
-                                return FACING_UNCERTAIN;
-                            }
-                            if (corner_sign == FACING_BACK && g <= margin) {
-                                return FACING_UNCERTAIN;
-                            }
-                        }
+                for (int c = 0; c < 3; ++c) {
+                    if (a[ii][jj][c] < a_lo[c]) a_lo[c] = a[ii][jj][c];
+                    if (a[ii][jj][c] > a_hi[c]) a_hi[c] = a[ii][jj][c];
+                }
+            }
+        }
+        double b_lo[3] = { b[0][0][0], b[0][0][1], b[0][0][2] };
+        double b_hi[3] = { b[0][0][0], b[0][0][1], b[0][0][2] };
+        for (int ii = 0; ii < 3; ++ii) {
+            for (int jj = 0; jj < 2; ++jj) {
+                for (int c = 0; c < 3; ++c) {
+                    if (b[ii][jj][c] < b_lo[c]) b_lo[c] = b[ii][jj][c];
+                    if (b[ii][jj][c] > b_hi[c]) b_hi[c] = b[ii][jj][c];
+                }
+            }
+        }
+        double p_lo[3] = { pts[0][0], pts[0][1], pts[0][2] };
+        double p_hi[3] = { pts[0][0], pts[0][1], pts[0][2] };
+        for (int ii = 1; ii < 9; ++ii) {
+            for (int c = 0; c < 3; ++c) {
+                if (pts[ii][c] < p_lo[c]) p_lo[c] = pts[ii][c];
+                if (pts[ii][c] > p_hi[c]) p_hi[c] = pts[ii][c];
+            }
+        }
+        auto mul_iv = [](const double al, const double ah, const double bl, const double bh,
+                         double &ol, double &oh) {
+            const double p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+            ol = fmin(fmin(p0, p1), fmin(p2, p3));
+            oh = fmax(fmax(p0, p1), fmax(p2, p3));
+        };
+        const int yzx[3] = { 1, 2, 0 };
+        const int zxy[3] = { 2, 0, 1 };
+        double box_lo = 0.0;
+        double box_hi = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            double ll, lh, rl, rh, tl, th;
+            mul_iv(a_lo[yzx[c]], a_hi[yzx[c]], b_lo[zxy[c]], b_hi[zxy[c]], ll, lh);
+            mul_iv(a_lo[zxy[c]], a_hi[zxy[c]], b_lo[yzx[c]], b_hi[yzx[c]], rl, rh);
+            mul_iv(p_lo[c], p_hi[c], ll - rh, lh - rl, tl, th);
+            box_lo += tl;
+            box_hi += th;
+        }
+        if (classify_facing_range(box_lo, box_hi, margin) == corner_sign) {
+            return corner_sign;
+        }
+
+        // Exact 4x4 tangent-normal Bernstein convolution (productWeights(1, 2)).
+        constexpr double TW[2][3] = {
+            { 1.0, 2.0 / 3.0, 1.0 / 3.0 },
+            { 1.0 / 3.0, 2.0 / 3.0, 1.0 }
+        };
+        double normals[4][4][3];
+        for (int ii = 0; ii < 4; ++ii) {
+            for (int jj = 0; jj < 4; ++jj) {
+                normals[ii][jj][0] = 0.0;
+                normals[ii][jj][1] = 0.0;
+                normals[ii][jj][2] = 0.0;
+            }
+        }
+        for (int ii = 0; ii < 2; ++ii) {
+            for (int jj = 0; jj < 3; ++jj) {
+                for (int kk = 0; kk < 3; ++kk) {
+                    for (int ll = 0; ll < 2; ++ll) {
+                        const double w = TW[ii][kk] * TW[ll][jj];
+                        vec3_cross_d(a[ii][jj], b[kk][ll], cr);
+                        normals[ii + kk][jj + ll][0] += w * cr[0];
+                        normals[ii + kk][jj + ll][1] += w * cr[1];
+                        normals[ii + kk][jj + ll][2] += w * cr[2];
                     }
+                }
+            }
+        }
+
+        // Exact 6x6 perspective determinant Bernstein coefficients (productWeights(2, 3)).
+        constexpr double NW[3][4] = {
+            { 1.0, 0.6, 0.3, 0.1 },
+            { 0.4, 0.6, 0.6, 0.4 },
+            { 0.1, 0.3, 0.6, 1.0 }
+        };
+        double coeffs[6][6];
+        for (int ii = 0; ii < 6; ++ii) {
+            for (int jj = 0; jj < 6; ++jj) {
+                coeffs[ii][jj] = 0.0;
+            }
+        }
+        for (int ii = 0; ii < 3; ++ii) {
+            for (int jj = 0; jj < 3; ++jj) {
+                const double *pt = pts[tensor[ii][jj]];
+                for (int kk = 0; kk < 4; ++kk) {
+                    for (int ll = 0; ll < 4; ++ll) {
+                        const double w = NW[ii][kk] * NW[jj][ll];
+                        coeffs[ii + kk][jj + ll] += w * vec3_dot_d(pt, normals[kk][ll]);
+                    }
+                }
+            }
+        }
+        for (int ii = 0; ii < 6; ++ii) {
+            for (int jj = 0; jj < 6; ++jj) {
+                if (corner_sign == FACING_FRONT && coeffs[ii][jj] >= -margin) {
+                    return FACING_UNCERTAIN;
+                }
+                if (corner_sign == FACING_BACK && coeffs[ii][jj] <= margin) {
+                    return FACING_UNCERTAIN;
                 }
             }
         }

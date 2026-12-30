@@ -242,7 +242,7 @@ fn checkDiskOutputFormats(allocator: std.mem.Allocator, io: std.Io) !void {
     const out_files = [_]luca.ImageSaveOpts{
         .{ .format = .bmp, .file_bits = 8, .scaling = .none },
         .{ .format = .tiff, .file_bits = 16, .scaling = .none },
-        .{ .format = .fimg, .scaling = .none },
+        .{ .format = .fimg, .file_bits = null, .scaling = .none },
     };
     const cam = luca.CameraInput{
         .pixels_num = .{ 16, 16 },

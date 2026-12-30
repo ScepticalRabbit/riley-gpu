@@ -12,6 +12,8 @@ const buildconfig = @import("buildconfig.zig");
 const rasterconfig = @import("rasterconfig.zig");
 const validateinput = @import("validateinput.zig");
 const hip_backend = @import("hip_backend.zig");
+const report = @import("report.zig");
+const saveoverlap = @import("saveoverlap.zig");
 
 const F = buildconfig.F;
 
@@ -22,13 +24,35 @@ const F = buildconfig.F;
 pub const maths = struct {
     pub const F = buildconfig.F;
     pub const Scal = buildconfig.Scal;
+    pub const Vec2F = luca.Vec2F;
+    pub const Vec3F = luca.Vec3F;
+    pub const Vec2T = lm.Vec2T;
+    pub const Vec3T = lm.Vec3T;
+    pub const Vec2Ops = struct {
+        pub fn cross2(comptime T: type, vec0: Vec2T(T), vec1: Vec2T(T)) T {
+            return vec0.x() * vec1.y() - vec0.y() * vec1.x();
+        }
+
+        pub fn cross3(
+            comptime T: type,
+            pt_a: Vec2T(T),
+            pt_b: Vec2T(T),
+            pt_c: Vec2T(T),
+        ) T {
+            return (pt_b.x() - pt_a.x()) * (pt_c.y() - pt_a.y()) -
+                (pt_b.y() - pt_a.y()) * (pt_c.x() - pt_a.x());
+        }
+    };
+    pub const Vec3Ops = lm.Vec3Ops;
+    pub const Mat22F = luca.Mat22F;
+    pub const Mat33F = luca.Mat33F;
+    pub const Mat44F = luca.Mat44F;
+    pub const MatSlice = lm.MatSlice;
     pub const VecStack = lm.VecStack;
     pub const MatStack = lm.MatStack;
     pub const MatView = lm.MatView;
     pub const NDArray = lm.NDArray;
-    pub const Vec3F = luca.Vec3F;
-    pub const Mat33F = luca.Mat33F;
-    pub const Mat44F = luca.Mat44F;
+    pub const MappedNDArray = lm.MappedNDArray;
     pub const Rotation = luca.Rotation;
     pub const initVec3 = lm.initVec3;
     pub const initVec4 = lm.initVec4;
@@ -215,15 +239,40 @@ pub const RasterConfig = rasterconfig.RasterConfig;
 pub const ParallelConfig = rasterconfig.ParallelConfig;
 pub const OutputConfig = rasterconfig.OutputConfig;
 pub const AdvancedConfig = rasterconfig.AdvancedConfig;
+pub const AdvancedThreading = rasterconfig.AdvancedThreading;
 pub const RasterTuning = rasterconfig.RasterTuning;
 pub const DistortionTuning = rasterconfig.DistortionTuning;
 pub const SolverTuning = rasterconfig.SolverTuning;
+pub const SolverTuningOneRoot = rasterconfig.SolverTuningOneRoot;
+pub const SolverTuningMultiroot = rasterconfig.SolverTuningMultiroot;
+pub const MultirootPatchCertificate = rasterconfig.MultirootPatchCertificate;
+pub const SingleRootHullMode = rasterconfig.SingleRootHullMode;
+pub const SingleRootHullConfig = rasterconfig.SingleRootHullConfig;
+pub const AdaptiveHullFallback = rasterconfig.AdaptiveHullFallback;
+pub const EdgeFunMode = rasterconfig.EdgeFunMode;
+pub const NewtonSeedMode = rasterconfig.NewtonSeedMode;
+pub const GeometrySchedulingMode = rasterconfig.GeometrySchedulingMode;
 pub const SolverMode = rasterconfig.SolverMode;
 pub const BufferMode = rasterconfig.BufferMode;
 pub const SaveStrategy = rasterconfig.SaveStrategy;
 pub const RenderMode = rasterconfig.RenderMode;
 pub const ReportMode = rasterconfig.ReportMode;
 pub const ValidateInput = rasterconfig.ValidateInput;
+pub const InputValidationError = validateinput.InputValidationError;
+pub const EndToEndTimes = report.EndToEndTimes;
+pub const FrameTimes = report.FrameTimes;
+pub const GlobalSubpxTimes = report.GlobalSubpxTimes;
+pub const GlobalSubpxStats = report.GlobalSubpxStats;
+pub const GeomTimes = report.GeomTimes;
+pub const BenchLog = report.BenchLog;
+pub const CoherentStats = report.CoherentStats;
+pub const FrameBenchCapture = report.FrameBenchCapture;
+pub const RasterAdvancedOptions = struct {
+    bench_capture: ?[]report.FrameBenchCapture = null,
+    end_to_end_capture: ?*report.EndToEndTimes = null,
+};
+pub const max_channels = buildconfig.config.max_image_channels;
+pub const max_registers = buildconfig.config.shaderpipe.max_registers;
 pub const HipError = hip_backend.HipError;
 pub const smokeAddGPU = hip_backend.smokeAdd;
 
@@ -237,17 +286,46 @@ pub fn calcAllFramesImageDims(
     meshes: []const luca.MeshInput,
     config: rasterconfig.RasterConfig,
 ) ![5]usize {
-    const summary = try validateinput.validateSceneInputs(
-        cam_inps,
-        meshes,
-        config,
-        if (config.save_strategy == .disk or config.save_strategy == .both)
-            "."
-        else
-            null,
-        null,
-    );
-    return summary.img_dims;
+    if (meshes.len == 0) {
+        return error.NoMeshes;
+    }
+    if (cam_inps.len == 0) {
+        return error.NoCameras;
+    }
+
+    var max_pix_num: [2]u32 = .{ 0, 0 };
+    for (cam_inps) |camera| {
+        const cols, const rows = camera.pixels_num;
+        if (cols == 0 or rows == 0) {
+            return error.InvalidCameraPixels;
+        }
+        max_pix_num[0] = @max(max_pix_num[0], cols);
+        max_pix_num[1] = @max(max_pix_num[1], rows);
+    }
+
+    for (cam_inps) |camera| {
+        var compatible = false;
+        for (meshes) |mesh| {
+            if (luca.shaderops.hasShader(mesh.shaders, camera.render_format)) {
+                compatible = true;
+            }
+        }
+        if (!compatible) {
+            return error.NoCompatibleShader;
+        }
+    }
+
+    const num_time = validateinput.countFrames(meshes, cam_inps);
+    const num_fields = validateinput.countOutputFields(meshes, cam_inps);
+    _ = config;
+
+    return .{
+        cam_inps.len,
+        num_time,
+        @as(usize, num_fields),
+        max_pix_num[1],
+        max_pix_num[0],
+    };
 }
 
 /// Render the scene on the HIP GPU and return an image batch shaped by
@@ -260,12 +338,58 @@ pub fn rasterGPU(
     config: rasterconfig.RasterConfig,
     out_dir_path: ?[]const u8,
 ) !?lm.NDArray(F) {
-    const summary = try validateinput.validateSceneInputs(
+    return rasterAdvancedGPU(
+        outer_alloc,
+        user_io,
+        cam_inps,
+        meshes,
+        config,
+        out_dir_path,
+        .{},
+    );
+}
+
+/// Render the scene on the HIP GPU into caller-owned `images_arr`.
+pub fn rasterIntoGPU(
+    outer_alloc: std.mem.Allocator,
+    user_io: std.Io,
+    cam_inps: []const luca.CameraInput,
+    meshes: []const luca.MeshInput,
+    config: rasterconfig.RasterConfig,
+    out_dir_path: ?[]const u8,
+    images_arr: ?*lm.NDArray(F),
+) !void {
+    try rasterAdvancedIntoGPU(
+        outer_alloc,
+        user_io,
+        cam_inps,
+        meshes,
+        config,
+        out_dir_path,
+        images_arr,
+        .{},
+    );
+}
+
+/// Render the scene on the HIP GPU with optional benchmark/timing capture.
+pub fn rasterAdvancedGPU(
+    outer_alloc: std.mem.Allocator,
+    user_io: std.Io,
+    cam_inps: []const luca.CameraInput,
+    meshes: []const luca.MeshInput,
+    config: rasterconfig.RasterConfig,
+    out_dir_path: ?[]const u8,
+    options: RasterAdvancedOptions,
+) !?lm.NDArray(F) {
+    const bench_len: ?usize = if (options.bench_capture) |capt| capt.len else null;
+    const summary = try validateinput.validateAndSummarise(
         cam_inps,
         meshes,
         config,
         out_dir_path,
         null,
+        false,
+        bench_len,
     );
 
     var images_arr_opt: ?lm.NDArray(F) = null;
@@ -280,7 +404,7 @@ pub fn rasterGPU(
         images_arr.deinit(outer_alloc);
     };
 
-    try rasterIntoGPU(
+    try rasterAdvancedIntoGPU(
         outer_alloc,
         user_io,
         cam_inps,
@@ -288,13 +412,14 @@ pub fn rasterGPU(
         config,
         out_dir_path,
         if (images_arr_opt) |*images_arr| images_arr else null,
+        options,
     );
 
     return images_arr_opt;
 }
 
-/// Render the scene on the HIP GPU into caller-owned `images_arr`.
-pub fn rasterIntoGPU(
+/// Render the scene on the HIP GPU into caller-owned `images_arr` with timing capture.
+pub fn rasterAdvancedIntoGPU(
     outer_alloc: std.mem.Allocator,
     user_io: std.Io,
     cam_inps: []const luca.CameraInput,
@@ -302,33 +427,32 @@ pub fn rasterIntoGPU(
     config: rasterconfig.RasterConfig,
     out_dir_path: ?[]const u8,
     images_arr: ?*lm.NDArray(F),
+    options: RasterAdvancedOptions,
 ) !void {
-    const summary = try validateinput.validateSceneInputs(
+    const time_start_render = report.timestamp(user_io, config.report_perf);
+    const bench_len: ?usize = if (options.bench_capture) |capt| capt.len else null;
+    const summary = try validateinput.validateAndSummarise(
         cam_inps,
         meshes,
         config,
         out_dir_path,
         images_arr,
+        true,
+        bench_len,
     );
-
-    const tile_size: u32 = if (config.advanced.raster.tile_size_override) |ts|
-        @intCast(ts)
-    else
-        16;
-
-    const solver_mode: u32 = switch (config.advanced.solver.mode) {
-        .singleroot => hip_c.RILEY_HIP_SOLVER_SINGLEROOT,
-        .multiroot_fast => hip_c.RILEY_HIP_SOLVER_MULTIROOT_FAST,
-        .multiroot_robust => hip_c.RILEY_HIP_SOLVER_MULTIROOT_ROBUST,
-    };
 
     var arena = std.heap.ArenaAllocator.init(outer_alloc);
     defer arena.deinit();
     const scratch_alloc = arena.allocator();
 
+    const time_start_subtess = report.timestamp(user_io, config.report_perf);
     const active_meshes = try luca.meshsubtess.preprocessMeshes(scratch_alloc, meshes);
+    const time_end_subtess = report.timestamp(user_io, config.report_perf);
 
     const packed_connects = try scratch_alloc.alloc([]u32, active_meshes.len);
+    const static_descs = try scratch_alloc.alloc(hip_backend.MeshGpuDesc, active_meshes.len);
+    var total_nodes_all: usize = 0;
+    var total_elems_all: usize = 0;
     for (active_meshes, 0..) |mesh_inp, mm| {
         const total_indices = mesh_inp.connect.table_mem.len;
         const conn_u32 = try scratch_alloc.alloc(u32, total_indices);
@@ -336,9 +460,53 @@ pub fn rasterIntoGPU(
             conn_u32[ii] = @intCast(node_idx);
         }
         packed_connects[mm] = conn_u32;
+        const nodes_num = mesh_inp.coords.getNodesNum();
+        const elems_num = mesh_inp.connect.getElemsNum();
+        total_nodes_all += nodes_num;
+        total_elems_all += elems_num;
+        static_descs[mm] = .{
+            .mesh_type = @backingInt(mesh_inp.mesh_type),
+            .nodes_num = @intCast(nodes_num),
+            .elems_num = @intCast(elems_num),
+            .nodes_per_elem = @intCast(mesh_inp.mesh_type.getNodesNum()),
+            .shader_kind = hip_c.RILEY_HIP_SHADER_CONSTANT,
+            .coord_mode = hip_c.RILEY_HIP_COORD_PARA,
+            .shader_channels = 1,
+            .coords_xyz = mesh_inp.coords.mem,
+            .disp_frame_xyz = null,
+            .connect = conn_u32,
+            .shader_field = null,
+            .shader_const_val = 1.0,
+            .shader_linear_coeffs = .{ 0.0, 0.0, 0.0 },
+            .shader_coord_scale = .{ 1.0, 1.0 },
+            .shader_coord_offset = .{ 0.0, 0.0 },
+            .shader_scale_mul = 1.0,
+            .shader_scale_add = 0.0,
+            .shader_output_gain = 1.0,
+            .shader_output_offset = 0.0,
+        };
+    }
+
+    var gpu_scene = try hip_backend.GpuScene.init(scratch_alloc, static_descs);
+    defer gpu_scene.deinit();
+
+    const cam_preps = try scratch_alloc.alloc(luca.cameraprojops.CameraPrepared, cam_inps.len);
+    var max_slot_elems: usize = 0;
+    for (cam_inps, 0..) |cam_inp, cc| {
+        cam_preps[cc] = try luca.cameraprojops.CameraPrepared.init(scratch_alloc, cam_inp);
+        const elems = @as(usize, cam_preps[cc].render_format.channels()) *
+            @as(usize, cam_preps[cc].pixels_num[0]) *
+            @as(usize, cam_preps[cc].pixels_num[1]);
+        max_slot_elems = @max(max_slot_elems, elems);
+    }
+    defer {
+        for (cam_preps) |cam_prep| {
+            cam_prep.deinit(scratch_alloc);
+        }
     }
 
     const mesh_descs = try scratch_alloc.alloc(hip_backend.MeshGpuDesc, active_meshes.len);
+    const active_indices = try scratch_alloc.alloc(u32, active_meshes.len);
 
     var out_dir_opt: ?std.Io.Dir = null;
     defer if (out_dir_opt) |dir| dir.close(user_io);
@@ -348,34 +516,77 @@ pub fn rasterIntoGPU(
         out_dir_opt = try std.Io.Dir.cwd().openDir(user_io, dir_path, .{});
     }
 
-    for (cam_inps, 0..) |cam_inp, cc| {
-        const cam_prep = try luca.cameraprojops.CameraPrepared.init(scratch_alloc, cam_inp);
-        defer cam_prep.deinit(scratch_alloc);
+    const use_overlap = out_dir_opt != null and config.output.disk_save_overlap;
+    var save_overlap = try saveoverlap.SaveOverlap.initMaybe(
+        outer_alloc,
+        user_io,
+        max_slot_elems,
+        config,
+        use_overlap,
+    );
+    defer save_overlap.deinit(outer_alloc);
 
+    const time_end_setup = report.timestamp(user_io, config.report_perf);
+    var end_to_end_times = report.EndToEndTimes{
+        .subtess_time = @floatFromInt(
+            time_start_subtess.durationTo(time_end_subtess).raw.nanoseconds,
+        ),
+        .setup_time = @floatFromInt(
+            time_start_render.durationTo(time_end_setup).raw.nanoseconds,
+        ),
+        .setup_other_time = @floatFromInt(
+            time_start_render.durationTo(time_end_setup).raw.nanoseconds,
+        ),
+    };
+    const time_start_dispatch = report.timestamp(user_io, config.report_perf);
+
+    const sync_frame_buf: []F = try scratch_alloc.alloc(
+        F,
+        if (!use_overlap) max_slot_elems else 0,
+    );
+
+    for (cam_preps, 0..) |*cam_prep, cc| {
         const rows_num: usize = @intCast(cam_prep.pixels_num[1]);
         const cols_num: usize = @intCast(cam_prep.pixels_num[0]);
         const out_chans: usize = @intCast(cam_prep.render_format.channels());
         const plane_stride = rows_num * cols_num;
-        const frame_buf = try scratch_alloc.alloc(F, out_chans * plane_stride);
+        const frame_elems = out_chans * plane_stride;
 
-        for (0..summary.frames_num) |ff| {
+        for (0..summary.num_time) |ff| {
+            const time_frame_start = report.timestamp(user_io, config.report_perf);
+
+            var cam_mesh_count: usize = 0;
             for (active_meshes, 0..) |mesh_inp, mm| {
-                mesh_descs[mm] = try buildMeshGpuDesc(
+                if (!luca.shaderops.hasShader(mesh_inp.shaders, cam_prep.render_format)) {
+                    continue;
+                }
+                mesh_descs[cam_mesh_count] = try buildMeshGpuDesc(
                     scratch_alloc,
-                    &cam_prep,
+                    cam_prep,
                     &mesh_inp,
                     packed_connects[mm],
                     ff,
                 );
+                active_indices[cam_mesh_count] = @intCast(mm);
+                cam_mesh_count += 1;
             }
 
-            try hip_backend.rasterFrame(
+            var save_slot_opt: ?*saveoverlap.SaveSlot = null;
+            const frame_buf: []F = if (use_overlap) blk: {
+                const slot = try save_overlap.acquireSlot(user_io);
+                save_slot_opt = slot;
+                break :blk slot.buf[0..frame_elems];
+            } else sync_frame_buf[0..frame_elems];
+
+            var gpu_timing = hip_backend.FrameTimingGpu{};
+            try gpu_scene.rasterFrame(
                 scratch_alloc,
-                &cam_prep,
-                tile_size,
-                solver_mode,
-                mesh_descs,
+                cam_prep,
+                config,
+                active_indices[0..cam_mesh_count],
+                mesh_descs[0..cam_mesh_count],
                 frame_buf,
+                if (config.report_perf == .bench) &gpu_timing else null,
             );
 
             if (images_arr) |out_arr| {
@@ -390,27 +601,112 @@ pub fn rasterIntoGPU(
                 }
             }
 
+            const time_save_start = report.timestamp(user_io, config.report_perf);
             if (out_dir_opt) |out_dir| {
-                const frame_dims = [3]usize{ out_chans, rows_num, cols_num };
-                const frame_arr = try lm.NDArray(F).init(
-                    scratch_alloc,
-                    frame_buf,
-                    frame_dims[0..],
+                if (use_overlap) {
+                    try save_overlap.submitSlot(
+                        user_io,
+                        save_slot_opt.?,
+                        out_dir,
+                        cc,
+                        ff,
+                        out_chans,
+                        rows_num,
+                        cols_num,
+                        cam_prep.render_format == .rgb,
+                        cam_prep.output_files,
+                    );
+                } else {
+                    const frame_dims = [3]usize{ out_chans, rows_num, cols_num };
+                    const frame_arr = try lm.NDArray(F).init(
+                        scratch_alloc,
+                        frame_buf,
+                        frame_dims[0..],
+                    );
+                    try luca.imageio.saveImages(
+                        user_io,
+                        out_dir,
+                        cc,
+                        ff,
+                        cam_prep.render_format.channels(),
+                        &frame_arr,
+                        if (cam_prep.render_format == .rgb) 3 else 1,
+                        cam_prep.output_files,
+                        config.output_name_format,
+                    );
+                }
+            }
+            const time_frame_end = report.timestamp(user_io, config.report_perf);
+
+            if (config.report_perf == .bench) {
+                const save_ns: F = @floatFromInt(
+                    time_save_start.durationTo(time_frame_end).raw.nanoseconds,
                 );
-                try luca.imageio.saveImages(
-                    user_io,
-                    out_dir,
-                    cc,
-                    ff,
-                    cam_prep.render_format.channels(),
-                    &frame_arr,
-                    if (cam_prep.render_format == .rgb) 3 else 1,
-                    cam_prep.output_files,
-                    config.output_name_format,
+                const active_ns: F = @floatFromInt(
+                    time_frame_start.durationTo(time_frame_end).raw.nanoseconds,
                 );
+                const bench_log = report.BenchLog{
+                    .total_nodes = total_nodes_all,
+                    .total_elems = total_elems_all,
+                    .frame_times = .{
+                        .geometry_prep = @floatCast(gpu_timing.geom_ns),
+                        .tile_overlap = @floatCast(gpu_timing.binning_ns),
+                        .raster_loop = @floatCast(gpu_timing.raster_ns + gpu_timing.psf_ns),
+                        .save_frame = save_ns,
+                        .active_time = active_ns,
+                        .latency_time = active_ns,
+                        .gpu_upload_ns = @floatCast(gpu_timing.upload_ns),
+                        .gpu_geom_ns = @floatCast(gpu_timing.geom_ns),
+                        .gpu_binning_ns = @floatCast(gpu_timing.binning_ns),
+                        .gpu_raster_ns = @floatCast(gpu_timing.raster_ns),
+                        .gpu_psf_ns = @floatCast(gpu_timing.psf_ns),
+                        .gpu_download_ns = @floatCast(gpu_timing.download_ns),
+                    },
+                };
+                if (options.bench_capture) |capt| {
+                    const idx = report.calcBenchCaptureIdx(cam_preps.len, cc, ff);
+                    capt[idx] = .{
+                        .camera_idx = cc,
+                        .frame_idx = ff,
+                        .bench_log = bench_log,
+                    };
+                }
+                if (config.report_console) {
+                    try report.printFrameReport(
+                        user_io,
+                        cam_prep,
+                        cc,
+                        ff,
+                        &bench_log,
+                        out_dir_path,
+                    );
+                }
             }
         }
     }
+
+    try save_overlap.finishAndCheckError(outer_alloc);
+
+    const time_end_render = report.timestamp(user_io, config.report_perf);
+    end_to_end_times.dispatch_time = @floatFromInt(
+        time_start_dispatch.durationTo(time_end_render).raw.nanoseconds,
+    );
+    end_to_end_times.total_time = @floatFromInt(
+        time_start_render.durationTo(time_end_render).raw.nanoseconds,
+    );
+    if (options.end_to_end_capture) |capt| {
+        capt.* = end_to_end_times;
+    }
+
+    try report.printRenderSummary(
+        user_io,
+        cam_preps,
+        config,
+        summary.num_time,
+        config.report_perf,
+        end_to_end_times,
+        options.bench_capture,
+    );
 }
 
 // --------------------------------------------------------------------------------------
@@ -437,7 +733,7 @@ fn buildMeshGpuDesc(
     } else null;
 
     var desc = hip_backend.MeshGpuDesc{
-        .mesh_type = @intFromEnum(mesh_inp.mesh_type),
+        .mesh_type = @backingInt(mesh_inp.mesh_type),
         .nodes_num = @intCast(nodes_num),
         .elems_num = @intCast(elems_num),
         .nodes_per_elem = @intCast(nodes_per_elem),
@@ -473,9 +769,7 @@ fn buildMeshGpuDesc(
         {
             try applyPipeSourceDesc(
                 scratch_alloc,
-                cam_prep,
                 mesh_inp,
-                disp_frame,
                 pipe.stages[0].shader.shader,
                 frame_idx,
                 &desc,
@@ -484,9 +778,7 @@ fn buildMeshGpuDesc(
         }
         desc.shader_pipe = try buildShaderPipeGpuDesc(
             scratch_alloc,
-            cam_prep,
             mesh_inp,
-            disp_frame,
             pipe,
             frame_idx,
             &desc,
@@ -501,7 +793,7 @@ fn buildMeshGpuDesc(
 
     switch (mono_shader) {
         .func => |func_inp| {
-            try applyFuncDesc(scratch_alloc, cam_prep, mesh_inp, disp_frame, func_inp, false, &desc);
+            try applyFuncDesc(scratch_alloc, mesh_inp, func_inp, false, &desc);
         },
         .nodal => |nodal_inp| {
             applyNodalDesc(nodes_num, frame_idx, nodal_inp, &desc);
@@ -554,9 +846,7 @@ fn meshDescToSource(desc: hip_backend.MeshGpuDesc) hip_backend.ShaderSourceGpuDe
 
 fn buildShaderPipeGpuDesc(
     scratch_alloc: std.mem.Allocator,
-    cam_prep: *const luca.cameraprojops.CameraPrepared,
     mesh_inp: *const luca.MeshInput,
-    disp_frame: ?[]const F,
     pipe: luca.ShaderPipeInput,
     frame_idx: usize,
     mesh_desc: *hip_backend.MeshGpuDesc,
@@ -575,9 +865,7 @@ fn buildShaderPipeGpuDesc(
                         tmp.shader_extra_params = @splat(0.0);
                         try applyFuncDesc(
                             scratch_alloc,
-                            cam_prep,
                             mesh_inp,
-                            disp_frame,
                             .{
                                 .uvs = fm.uvs,
                                 .builtin = fch.builtin,
@@ -590,9 +878,11 @@ fn buildShaderPipeGpuDesc(
                             false,
                             &tmp,
                         );
-                        if (tmp.normals_xyz != null) {
+                        if (tmp.normal_mode != hip_c.RILEY_HIP_NORMAL_NONE) {
                             mesh_desc.normal_mode = tmp.normal_mode;
                             mesh_desc.normals_xyz = tmp.normals_xyz;
+                            mesh_desc.normal_groups_num = tmp.normal_groups_num;
+                            mesh_desc.normal_groups = tmp.normal_groups;
                         }
                         const src_idx: u32 = @intCast(sources_list.items.len);
                         try sources_list.append(scratch_alloc, meshDescToSource(tmp));
@@ -609,16 +899,16 @@ fn buildShaderPipeGpuDesc(
                     tmp.shader_extra_params = @splat(0.0);
                     try applyPipeSourceDesc(
                         scratch_alloc,
-                        cam_prep,
                         mesh_inp,
-                        disp_frame,
                         sh_stage.shader,
                         frame_idx,
                         &tmp,
                     );
-                    if (tmp.normals_xyz != null) {
+                    if (tmp.normal_mode != hip_c.RILEY_HIP_NORMAL_NONE) {
                         mesh_desc.normal_mode = tmp.normal_mode;
                         mesh_desc.normals_xyz = tmp.normals_xyz;
+                        mesh_desc.normal_groups_num = tmp.normal_groups_num;
+                        mesh_desc.normal_groups = tmp.normal_groups;
                     }
                     const src_idx: u32 = @intCast(sources_list.items.len);
                     try sources_list.append(scratch_alloc, meshDescToSource(tmp));
@@ -850,9 +1140,7 @@ fn buildShaderPipeGpuDesc(
 
 fn applyPipeSourceDesc(
     scratch_alloc: std.mem.Allocator,
-    cam_prep: *const luca.cameraprojops.CameraPrepared,
     mesh_inp: *const luca.MeshInput,
-    disp_frame: ?[]const F,
     source: luca.PipeSourceInput,
     frame_idx: usize,
     desc: *hip_backend.MeshGpuDesc,
@@ -868,20 +1156,37 @@ fn applyPipeSourceDesc(
         .tex_rgb_u8 => |tex_inp| try applyTexDesc(u8, 3, scratch_alloc, mesh_inp, tex_inp, desc),
         .tex_rgb_u16 => |tex_inp| try applyTexDesc(u16, 3, scratch_alloc, mesh_inp, tex_inp, desc),
         .tex_rgb_f => |tex_inp| try applyTexDesc(F, 3, scratch_alloc, mesh_inp, tex_inp, desc),
+        .tex_multi_u8 => |tex_inp| try applyTexMultiDesc(
+            u8,
+            scratch_alloc,
+            mesh_inp,
+            tex_inp,
+            desc,
+        ),
+        .tex_multi_u16 => |tex_inp| try applyTexMultiDesc(
+            u16,
+            scratch_alloc,
+            mesh_inp,
+            tex_inp,
+            desc,
+        ),
+        .tex_multi_f => |tex_inp| try applyTexMultiDesc(
+            F,
+            scratch_alloc,
+            mesh_inp,
+            tex_inp,
+            desc,
+        ),
         .func => |func_inp| try applyFuncDesc(
             scratch_alloc,
-            cam_prep,
             mesh_inp,
-            disp_frame,
             func_inp,
             false,
             desc,
         ),
         .func_rgb => |func_inp| try applyFuncDesc(
             scratch_alloc,
-            cam_prep,
             mesh_inp,
-            disp_frame,
             func_inp,
             true,
             desc,
@@ -934,9 +1239,7 @@ fn packUvCoords(
 
 fn applyFuncDesc(
     scratch_alloc: std.mem.Allocator,
-    cam_prep: *const luca.cameraprojops.CameraPrepared,
     mesh_inp: *const luca.MeshInput,
-    disp_frame: ?[]const F,
     func_inp: luca.FuncInput,
     is_rgb: bool,
     desc: *hip_backend.MeshGpuDesc,
@@ -951,11 +1254,17 @@ fn applyFuncDesc(
     if (func_inp.uvs) |uv_inp| {
         try packUvCoords(scratch_alloc, mesh_inp, uv_inp, desc);
     }
+    const scale_factors = luca.imageops.getScaleFactors(
+        func_inp.scaling,
+        null,
+        .{ .min = 0.0, .range = 1.0 },
+    );
     desc.shader_channels = if (is_rgb) 3 else 1;
     desc.shader_coord_scale = norm_params.coord_scale;
     desc.shader_coord_offset = norm_params.coord_offset;
-    desc.shader_output_gain = func_inp.output_gain;
-    desc.shader_output_offset = func_inp.output_offset;
+    desc.shader_output_gain = scale_factors.mul * func_inp.output_gain;
+    desc.shader_output_offset =
+        scale_factors.add * func_inp.output_gain + func_inp.output_offset;
 
     switch (func_inp.builtin) {
         .constant => {
@@ -1053,134 +1362,56 @@ fn applyFuncDesc(
                 desc.shader_extra_params[ch * 2 + 0] = lp.coeffs_rgb[ch][0];
                 desc.shader_extra_params[ch * 2 + 1] = lp.coeffs_rgb[ch][1];
             }
-            try prepareProjectedNormals(scratch_alloc, cam_prep, mesh_inp, disp_frame, desc);
+            try setupGpuNormals(scratch_alloc, mesh_inp, desc);
         },
     }
 }
 
-fn prepareProjectedNormals(
+fn setupGpuNormals(
     scratch_alloc: std.mem.Allocator,
-    cam_prep: *const luca.cameraprojops.CameraPrepared,
     mesh_inp: *const luca.MeshInput,
-    disp_frame: ?[]const F,
     desc: *hip_backend.MeshGpuDesc,
 ) !void {
-    if (mesh_inp.normals == .none) {
-        return;
+    switch (mesh_inp.normals) {
+        .none => {
+            desc.normal_mode = hip_c.RILEY_HIP_NORMAL_NONE;
+            return;
+        },
+        .exact => {
+            desc.normal_mode = hip_c.RILEY_HIP_NORMAL_EXACT;
+            desc.normal_groups_num = 0;
+            desc.normal_groups = null;
+            return;
+        },
+        .avg => |grp_opt| {
+            desc.normal_mode = hip_c.RILEY_HIP_NORMAL_AVG;
+            try packNormalGroups(scratch_alloc, mesh_inp, grp_opt, desc);
+        },
+        .angle_avg => |grp_opt| {
+            desc.normal_mode = hip_c.RILEY_HIP_NORMAL_ANGLE_AVG;
+            try packNormalGroups(scratch_alloc, mesh_inp, grp_opt, desc);
+        },
     }
+}
 
-    const nodes_num = mesh_inp.coords.getNodesNum();
-    const elems_num = mesh_inp.connect.getElemsNum();
-    var proj_coords = try luca.Coords.initAlloc(scratch_alloc, nodes_num);
-    const is_tri3 = (mesh_inp.mesh_type == .tri3 or mesh_inp.mesh_type == .tri3opt);
-    const px_x: F = @floatFromInt(cam_prep.pixels_num[0]);
-    const px_y: F = @floatFromInt(cam_prep.pixels_num[1]);
-    const x_scale = cam_prep.image_dist * px_x / cam_prep.image_dims[0];
-    const y_scale = cam_prep.image_dist * px_y / cam_prep.image_dims[1];
-
-    for (0..nodes_num) |nn| {
-        const base = nn * 3;
-        var wx = mesh_inp.coords.mem[base + 0];
-        var wy = mesh_inp.coords.mem[base + 1];
-        var wz = mesh_inp.coords.mem[base + 2];
-        if (disp_frame) |disp| {
-            wx += disp[base + 0];
-            wy += disp[base + 1];
-            wz += disp[base + 2];
+fn packNormalGroups(
+    scratch_alloc: std.mem.Allocator,
+    mesh_inp: *const luca.MeshInput,
+    grp_opt: ?luca.NormalConnect,
+    desc: *hip_backend.MeshGpuDesc,
+) !void {
+    if (grp_opt) |explicit| {
+        const total = explicit.connect.slice.len;
+        const groups_u32 = try scratch_alloc.alloc(u32, total);
+        for (explicit.connect.slice, 0..) |grp_idx, ii| {
+            groups_u32[ii] = @intCast(grp_idx);
         }
-        const m = cam_prep.world_to_cam_mat;
-        const cx = m.get(0, 0) * wx + m.get(0, 1) * wy + m.get(0, 2) * wz + m.get(0, 3);
-        const cy = m.get(1, 0) * wx + m.get(1, 1) * wy + m.get(1, 2) * wz + m.get(1, 3);
-        const cz = m.get(2, 0) * wx + m.get(2, 1) * wy + m.get(2, 2) * wz + m.get(2, 3);
-        const depth = -cz;
-        if (is_tri3) {
-            const inv_d = 1.0 / depth;
-            const rx = (cam_prep.image_dist * cx * inv_d) * (2.0 / cam_prep.image_dims[0]);
-            const ry = (cam_prep.image_dist * cy * inv_d) * (2.0 / cam_prep.image_dims[1]);
-            proj_coords.mat.set(nn, 0, 0.5 * px_x * rx + cam_prep.principal_point_px[0]);
-            proj_coords.mat.set(nn, 1, cam_prep.principal_point_px[1] - 0.5 * px_y * ry);
-            proj_coords.mat.set(nn, 2, depth);
-        } else {
-            proj_coords.mat.set(nn, 0, cx * x_scale);
-            proj_coords.mat.set(nn, 1, -cy * y_scale);
-            proj_coords.mat.set(nn, 2, depth);
-        }
+        desc.normal_groups_num = @intCast(explicit.groups_num);
+        desc.normal_groups = groups_u32;
+    } else {
+        desc.normal_groups_num = @intCast(mesh_inp.coords.getNodesNum());
+        desc.normal_groups = null;
     }
-
-    const normal_static = try luca.normals.createNormalStaticFromInput(
-        scratch_alloc,
-        mesh_inp.normals,
-        &mesh_inp.connect,
-    );
-    const vis_inds = try scratch_alloc.alloc(usize, elems_num);
-    for (0..elems_num) |ee| {
-        vis_inds[ee] = ee;
-    }
-
-    const mapped = switch (mesh_inp.mesh_type) {
-        .tri3 => try luca.normals.prepVisNormals(
-            .tri3,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-        .tri3opt => try luca.normals.prepVisNormals(
-            .tri3opt,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-        .tri6 => try luca.normals.prepVisNormals(
-            .tri6,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-        .quad4 => try luca.normals.prepVisNormals(
-            .quad4,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-        .quad8 => try luca.normals.prepVisNormals(
-            .quad8,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-        .quad9 => try luca.normals.prepVisNormals(
-            .quad9,
-            scratch_alloc,
-            &proj_coords,
-            &mesh_inp.connect,
-            vis_inds,
-            normal_static,
-        ),
-    };
-
-    // Pack Luca's [elem][3][local_node] into [elem * N + local_node][3] for GPU.
-    const n_per_elem = mesh_inp.mesh_type.getNodesNum();
-    const packed_nrms = try scratch_alloc.alloc(F, elems_num * n_per_elem * 3);
-    for (0..elems_num) |ee| {
-        for (0..n_per_elem) |nn| {
-            const dst = (ee * n_per_elem + nn) * 3;
-            packed_nrms[dst + 0] = mapped.array.get(&.{ ee, 0, nn });
-            packed_nrms[dst + 1] = mapped.array.get(&.{ ee, 1, nn });
-            packed_nrms[dst + 2] = mapped.array.get(&.{ ee, 2, nn });
-        }
-    }
-    desc.normal_mode = hip_c.RILEY_HIP_NORMAL_PER_ELEM_NODE;
-    desc.normals_xyz = packed_nrms;
 }
 
 fn encodeTexSamp(cfg: luca.TexSampConfig) u32 {
@@ -1248,6 +1479,59 @@ fn applySpeckleDesc(
     desc.shader_extra_params[12] = @floatFromInt(nb_count);
     desc.shader_extra_params[13] = @floatFromInt(grid.seed & 0xffff);
     desc.shader_extra_params[14] = @floatFromInt(grid.seed >> 16);
+}
+
+fn applyTexMultiDesc(
+    comptime T: type,
+    scratch_alloc: std.mem.Allocator,
+    mesh_inp: *const luca.MeshInput,
+    tex_inp: luca.TexInput(luca.TexDataDyn(T)),
+    desc: *hip_backend.MeshGpuDesc,
+) !void {
+    try luca.validatearrays.checkTexMultiLayout(tex_inp.tex);
+    const src = &tex_inp.tex.array;
+    const channels = src.dims[0];
+    const rows = tex_inp.tex.rows_num;
+    const cols = tex_inp.tex.cols_num;
+    const float_tex = try luca.TexDataDyn(F).init(scratch_alloc, channels, rows, cols);
+
+    for (0..channels) |ch| {
+        for (0..rows) |rr| {
+            const src_start = src.subBase2(ch, rr);
+            const dst_start = float_tex.array.subBase2(ch, rr);
+            for (
+                src.slice[src_start..][0..cols],
+                float_tex.array.slice[dst_start..][0..cols],
+            ) |sample, *dst_val| {
+                dst_val.* = switch (@typeInfo(T)) {
+                    .int => @as(F, @floatFromInt(sample)),
+                    .float => @as(F, @floatCast(sample)),
+                    else => @compileError("Unsupported texture storage type"),
+                };
+            }
+        }
+    }
+
+    const scale_params = luca.imageops.getScalingParamsTex(
+        F,
+        null,
+        &float_tex,
+        tex_inp.scaling,
+    );
+    const factors = luca.imageops.getScaleFactors(tex_inp.scaling, null, scale_params);
+
+    desc.shader_kind = hip_c.RILEY_HIP_SHADER_TEXTURE;
+    desc.shader_channels = @intCast(channels);
+    try packUvCoords(scratch_alloc, mesh_inp, tex_inp.uvs, desc);
+    desc.tex_data = float_tex.array.slice;
+    desc.tex_rows = @intCast(rows);
+    desc.tex_cols = @intCast(cols);
+    desc.tex_chans = @intCast(channels);
+    desc.tex_samp = encodeTexSamp(tex_inp.samp_cfg);
+    desc.shader_scale_mul = factors.mul;
+    desc.shader_scale_add = factors.add;
+    desc.shader_output_gain = tex_inp.output_gain;
+    desc.shader_output_offset = tex_inp.output_offset;
 }
 
 fn applyTexDesc(

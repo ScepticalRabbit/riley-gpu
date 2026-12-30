@@ -226,8 +226,13 @@ __device__ __forceinline__ bool distort_inv_norm(
         return true;
     }
 
+#ifndef RILEY_HIP_TOL_FAST
+#define RILEY_HIP_TOL_FAST 0
+#endif
+
     constexpr T RESID_TOL = std::is_same<T, double>::value
-        ? static_cast<T>(1e-12) : static_cast<T>(1e-5);
+        ? static_cast<T>(RILEY_HIP_TOL_FAST ? 5e-11 : 1e-12)
+        : static_cast<T>(1e-5);
     constexpr T DELTA_TOL = std::is_same<T, double>::value
         ? static_cast<T>(1e-10) : static_cast<T>(1e-5);
     constexpr T DET_TOL = std::is_same<T, double>::value

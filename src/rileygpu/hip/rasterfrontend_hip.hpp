@@ -14,6 +14,8 @@
 #include "luca_hip.hpp"
 #include "geometrykernels_hip.hpp"
 #include "elemfacing_hip.hpp"
+#include "hulladaptive_hip.hpp"
+#include "hullmultiroot_hip.hpp"
 
 namespace riley_gpu {
 
@@ -75,74 +77,6 @@ __global__ void deform_and_transform_nodes_kernel(
     coords_proj_xyz[base + 2] = proj_pt.z;
 }
 
-template <typename T, int N>
-__device__ __forceinline__ T eval_projected_jacobian_sign(
-    const T node_x[N],
-    const T node_y[N],
-    const T node_z[N],
-    const T xi,
-    const T eta
-) {
-    T shape_vals[N];
-    T deriv_xi[N];
-    T deriv_eta[N];
-    luca_gpu::eval_shape_func<T, N>(xi, eta, shape_vals, deriv_xi, deriv_eta);
-
-    T px = static_cast<T>(0.0);
-    T py = static_cast<T>(0.0);
-    T pz = static_cast<T>(0.0);
-    T dx_dxi = static_cast<T>(0.0);
-    T dy_dxi = static_cast<T>(0.0);
-    T dz_dxi = static_cast<T>(0.0);
-    T dx_deta = static_cast<T>(0.0);
-    T dy_deta = static_cast<T>(0.0);
-    T dz_deta = static_cast<T>(0.0);
-
-    #pragma unroll
-    for (int nn = 0; nn < N; ++nn) {
-        px += shape_vals[nn] * node_x[nn];
-        py += shape_vals[nn] * node_y[nn];
-        pz += shape_vals[nn] * node_z[nn];
-        dx_dxi += deriv_xi[nn] * node_x[nn];
-        dy_dxi += deriv_xi[nn] * node_y[nn];
-        dz_dxi += deriv_xi[nn] * node_z[nn];
-        dx_deta += deriv_eta[nn] * node_x[nn];
-        dy_deta += deriv_eta[nn] * node_y[nn];
-        dz_deta += deriv_eta[nn] * node_z[nn];
-    }
-
-    const T dux = dx_dxi * pz - px * dz_dxi;
-    const T duy = dy_dxi * pz - py * dz_dxi;
-    const T dvx = dx_deta * pz - px * dz_deta;
-    const T dvy = dy_deta * pz - py * dz_deta;
-
-    // Negative determinant in raster (+y down) space corresponds to front-facing.
-    return -(dux * dvy - dvx * duy);
-}
-
-template <typename T>
-__device__ __forceinline__ void expand_bbox_bezier_mid(
-    const luca_gpu::CameraDeviceParams<T> &camera,
-    const T x0, const T y0, const T z0,
-    const T xm, const T ym, const T zm,
-    const T x1, const T y1, const T z1,
-    T &x_min, T &x_max, T &y_min, T &y_max
-) {
-    const T half = static_cast<T>(0.5);
-    const T two = static_cast<T>(2.0);
-    const T cx = two * xm - half * (x0 + x1);
-    const T cy = two * ym - half * (y0 + y1);
-    const T cz = two * zm - half * (z0 + z1);
-    if (cz > TolParams<T>::PROJECTIVE_Z_MIN) {
-        const T rx = cx / cz + camera.principal_point_x;
-        const T ry = cy / cz + camera.principal_point_y;
-        x_min = lagomath_gpu::min_val(x_min, rx);
-        x_max = lagomath_gpu::max_val(x_max, rx);
-        y_min = lagomath_gpu::min_val(y_min, ry);
-        y_max = lagomath_gpu::max_val(y_max, ry);
-    }
-}
-
 template <typename T>
 __global__ void calc_elem_bounds_kernel(
     const luca_gpu::CameraDeviceParams<T> camera,
@@ -153,7 +87,10 @@ __global__ void calc_elem_bounds_kernel(
     const uint32_t tiles_y,
     const T *coords_proj_xyz,
     const uint32_t *connect,
-    ElemBoundsDevice<T> *bounds_out
+    ElemBoundsDevice<T> *bounds_out,
+    SingleRootHullDevice<T> *sr_hulls_out,
+    MultiRootLeavesDevice<T> *mr_leaves_out,
+    Tri3OptPrecalcDevice<T> *tri3opt_pre_out
 ) {
     const uint32_t elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (elem_idx >= elems_num) {
@@ -202,6 +139,9 @@ __global__ void calc_elem_bounds_kernel(
             y_min = lagomath_gpu::min_val(y_min, ny[nn]);
             y_max = lagomath_gpu::max_val(y_max, ny[nn]);
         }
+        if (mesh_type == RILEY_HIP_MESH_TRI3OPT && tri3opt_pre_out != nullptr) {
+            prepare_tri3opt_precalc<T>(nx, ny, nz, signed_area, tri3opt_pre_out[elem_idx]);
+        }
     } else {
         // Exact Bernstein control points & facing classification (matching elemfacing.zig).
         T ctrl_x[9];
@@ -242,31 +182,118 @@ __global__ void calc_elem_bounds_kernel(
             return;
         }
         out.root_class = (facing == FACING_UNCERTAIN) ? 1u : 0u;
+        const bool use_multiroot =
+            (camera.solver_mode != RILEY_HIP_SOLVER_SINGLEROOT) && (out.root_class != 0u);
 
-        // Convex hull of Bernstein control points strictly encloses the rational patch!
-        for (int kk = 0; kk < ctrl_count; ++kk) {
-            if (ctrl_z[kk] > TolParams<T>::PROJECTIVE_Z_MIN) {
-                const T rx = ctrl_x[kk] / ctrl_z[kk] + camera.principal_point_x;
-                const T ry = ctrl_y[kk] / ctrl_z[kk] + camera.principal_point_y;
-                x_min = lagomath_gpu::min_val(x_min, rx);
-                x_max = lagomath_gpu::max_val(x_max, rx);
-                y_min = lagomath_gpu::min_val(y_min, ry);
-                y_max = lagomath_gpu::max_val(y_max, ry);
+        if (use_multiroot) {
+            if (mr_leaves_out != nullptr) {
+                MultiRootLeavesDevice<T> &mr = mr_leaves_out[elem_idx];
+                if (mesh_type == RILEY_HIP_MESH_QUAD4) {
+                    prepare_four_bezier_leaves<T, 4>(
+                        camera, nx, ny, nz, camera.multiroot_patch_cert, mr
+                    );
+                } else if (mesh_type == RILEY_HIP_MESH_TRI6) {
+                    prepare_four_bezier_leaves<T, 6>(
+                        camera, nx, ny, nz, camera.multiroot_patch_cert, mr
+                    );
+                } else if (mesh_type == RILEY_HIP_MESH_QUAD8) {
+                    prepare_four_bezier_leaves<T, 8>(
+                        camera, nx, ny, nz, camera.multiroot_patch_cert, mr
+                    );
+                } else {
+                    prepare_four_bezier_leaves<T, 9>(
+                        camera, nx, ny, nz, camera.multiroot_patch_cert, mr
+                    );
+                }
+                for (int ll = 0; ll < 4; ++ll) {
+                    if (mr.leaves[ll].count >= 3) {
+                        x_min = lagomath_gpu::min_val(x_min, mr.leaves[ll].bbox[0]);
+                        x_max = lagomath_gpu::max_val(x_max, mr.leaves[ll].bbox[1]);
+                        y_min = lagomath_gpu::min_val(y_min, mr.leaves[ll].bbox[2]);
+                        y_max = lagomath_gpu::max_val(y_max, mr.leaves[ll].bbox[3]);
+                    }
+                }
             }
-        }
-        for (uint32_t nn = 0; nn < nodes_per_elem; ++nn) {
-            const T rx = nx[nn] / nz[nn] + camera.principal_point_x;
-            const T ry = ny[nn] / nz[nn] + camera.principal_point_y;
-            x_min = lagomath_gpu::min_val(x_min, rx);
-            x_max = lagomath_gpu::max_val(x_max, rx);
-            y_min = lagomath_gpu::min_val(y_min, ry);
-            y_max = lagomath_gpu::max_val(y_max, ry);
-        }
-        if (mesh_type != RILEY_HIP_MESH_QUAD4) {
-            x_min -= static_cast<T>(1.0);
-            x_max += static_cast<T>(1.0);
-            y_min -= static_cast<T>(1.0);
-            y_max += static_cast<T>(1.0);
+            // Fallback to Bernstein control hull if leaves were empty.
+            if (x_min > x_max) {
+                for (int kk = 0; kk < ctrl_count; ++kk) {
+                    if (ctrl_z[kk] > TolParams<T>::PROJECTIVE_Z_MIN) {
+                        const T rx = ctrl_x[kk] / ctrl_z[kk] + camera.principal_point_x;
+                        const T ry = ctrl_y[kk] / ctrl_z[kk] + camera.principal_point_y;
+                        x_min = lagomath_gpu::min_val(x_min, rx);
+                        x_max = lagomath_gpu::max_val(x_max, rx);
+                        y_min = lagomath_gpu::min_val(y_min, ry);
+                        y_max = lagomath_gpu::max_val(y_max, ry);
+                    }
+                }
+            }
+        } else {
+            // Single-root path: adaptive hull or padded nodal bbox.
+            bool built_hull = false;
+            if (camera.hull_mode != RILEY_HIP_HULL_OFF && sr_hulls_out != nullptr) {
+                T hx[8];
+                T hy[8];
+                int nh = 0;
+                if (mesh_type == RILEY_HIP_MESH_QUAD4) {
+                    built_hull = build_adaptive_hull_points<T, 4>(
+                        camera, nx, ny, nz, camera.hull_fallback, hx, hy, nh
+                    );
+                    if (built_hull) {
+                        make_adaptive_tessellation<T, 4>(hx, hy, sr_hulls_out[elem_idx]);
+                    }
+                } else if (mesh_type == RILEY_HIP_MESH_TRI6) {
+                    built_hull = build_adaptive_hull_points<T, 6>(
+                        camera, nx, ny, nz, camera.hull_fallback, hx, hy, nh
+                    );
+                    if (built_hull) {
+                        make_adaptive_tessellation<T, 6>(hx, hy, sr_hulls_out[elem_idx]);
+                    }
+                } else if (mesh_type == RILEY_HIP_MESH_QUAD8) {
+                    built_hull = build_adaptive_hull_points<T, 8>(
+                        camera, nx, ny, nz, camera.hull_fallback, hx, hy, nh
+                    );
+                    if (built_hull) {
+                        make_adaptive_tessellation<T, 8>(hx, hy, sr_hulls_out[elem_idx]);
+                    }
+                } else {
+                    built_hull = build_adaptive_hull_points<T, 9>(
+                        camera, nx, ny, nz, camera.hull_fallback, hx, hy, nh
+                    );
+                    if (built_hull) {
+                        make_adaptive_tessellation<T, 9>(hx, hy, sr_hulls_out[elem_idx]);
+                    }
+                }
+                if (built_hull) {
+                    for (int hh = 0; hh < nh; ++hh) {
+                        x_min = lagomath_gpu::min_val(x_min, hx[hh]);
+                        x_max = lagomath_gpu::max_val(x_max, hx[hh]);
+                        y_min = lagomath_gpu::min_val(y_min, hy[hh]);
+                        y_max = lagomath_gpu::max_val(y_max, hy[hh]);
+                    }
+                } else {
+                    sr_hulls_out[elem_idx].valid = 0;
+                }
+            } else if (sr_hulls_out != nullptr) {
+                sr_hulls_out[elem_idx].valid = 0;
+            }
+
+            if (!built_hull) {
+                for (uint32_t nn = 0; nn < nodes_per_elem; ++nn) {
+                    const T rx = nx[nn] / nz[nn] + camera.principal_point_x;
+                    const T ry = ny[nn] / nz[nn] + camera.principal_point_y;
+                    x_min = lagomath_gpu::min_val(x_min, rx);
+                    x_max = lagomath_gpu::max_val(x_max, rx);
+                    y_min = lagomath_gpu::min_val(y_min, ry);
+                    y_max = lagomath_gpu::max_val(y_max, ry);
+                }
+                const T pad_frac = camera.nodal_bbox_padding_fraction;
+                const T pad_x = (x_max - x_min) * pad_frac;
+                const T pad_y = (y_max - y_min) * pad_frac;
+                x_min -= pad_x;
+                x_max += pad_x;
+                y_min -= pad_y;
+                y_max += pad_y;
+            }
         }
     }
 
@@ -276,42 +303,78 @@ __global__ void calc_elem_bounds_kernel(
     out.y_min_f = y_min;
     out.y_max_f = y_max;
 
-    // For distorted cameras, map the perimeter of the ideal AABB through forward
-    // distortion to get the observed screen-space tile range.
+    // For distorted cameras, intersect ideal bounds with ideal_sensor_bounds and
+    // adaptively sample edges using distort_edge_spacing_px.
     T obs_x_min = x_min;
     T obs_x_max = x_max;
     T obs_y_min = y_min;
     T obs_y_max = y_max;
     if (camera.distort.model_type != luca_gpu::DISTORT_NONE) {
+        T walk_x_min = x_min;
+        T walk_x_max = x_max;
+        T walk_y_min = y_min;
+        T walk_y_max = y_max;
+        if (camera.has_ideal_sensor_bounds != 0u) {
+            walk_x_min = lagomath_gpu::max_val(walk_x_min, camera.ideal_sensor_x_min);
+            walk_x_max = lagomath_gpu::min_val(walk_x_max, camera.ideal_sensor_x_max);
+            walk_y_min = lagomath_gpu::max_val(walk_y_min, camera.ideal_sensor_y_min);
+            walk_y_max = lagomath_gpu::min_val(walk_y_max, camera.ideal_sensor_y_max);
+            if (walk_x_min > walk_x_max || walk_y_min > walk_y_max) {
+                bounds_out[elem_idx] = out;
+                return;
+            }
+        }
+
         obs_x_min = static_cast<T>(1e30);
         obs_x_max = static_cast<T>(-1e30);
         obs_y_min = static_cast<T>(1e30);
         obs_y_max = static_cast<T>(-1e30);
-        constexpr int SAMPLES = 16;
-        const T dx = (x_max - x_min) / static_cast<T>(SAMPLES);
-        const T dy = (y_max - y_min) / static_cast<T>(SAMPLES);
-        for (int ss = 0; ss <= SAMPLES; ++ss) {
-            const T s_f = static_cast<T>(ss);
-            const T edge_pts[4][2] = {
-                { x_min + s_f * dx, y_min },
-                { x_min + s_f * dx, y_max },
-                { x_min, y_min + s_f * dy },
-                { x_max, y_min + s_f * dy }
-            };
-            for (int ee = 0; ee < 4; ++ee) {
-                const T nx_i = (edge_pts[ee][0] - camera.principal_point_x) / camera.focal_px_x;
-                const T ny_i = (edge_pts[ee][1] - camera.principal_point_y) / camera.focal_px_y;
-                T nx_d = nx_i;
-                T ny_d = ny_i;
-                if (luca_gpu::distort_ford_norm<T>(camera.distort, nx_i, ny_i, nx_d, ny_d)) {
-                    const T ox = nx_d * camera.focal_px_x + camera.principal_point_x;
-                    const T oy = ny_d * camera.focal_px_y + camera.principal_point_y;
-                    obs_x_min = lagomath_gpu::min_val(obs_x_min, ox);
-                    obs_x_max = lagomath_gpu::max_val(obs_x_max, ox);
-                    obs_y_min = lagomath_gpu::min_val(obs_y_min, oy);
-                    obs_y_max = lagomath_gpu::max_val(obs_y_max, oy);
-                }
+
+        const T spacing = (camera.distort_edge_spacing_px > static_cast<T>(0.0))
+            ? camera.distort_edge_spacing_px
+            : static_cast<T>(1.0);
+        const T span_x = walk_x_max - walk_x_min;
+        const T span_y = walk_y_max - walk_y_min;
+        const int steps_x = lagomath_gpu::max_val(
+            1,
+            lagomath_gpu::min_val(256, static_cast<int>(ceil(span_x / spacing)))
+        );
+        const int steps_y = lagomath_gpu::max_val(
+            1,
+            lagomath_gpu::min_val(256, static_cast<int>(ceil(span_y / spacing)))
+        );
+        const T dx = span_x / static_cast<T>(steps_x);
+        const T dy = span_y / static_cast<T>(steps_y);
+
+        auto sample_pt = [&](const T ix, const T iy) {
+            const T nx_i = (ix - camera.principal_point_x) / camera.focal_px_x;
+            const T ny_i = (iy - camera.principal_point_y) / camera.focal_px_y;
+            T nx_d = nx_i;
+            T ny_d = ny_i;
+            if (luca_gpu::distort_ford_norm<T>(camera.distort, nx_i, ny_i, nx_d, ny_d)) {
+                const T ox = nx_d * camera.focal_px_x + camera.principal_point_x;
+                const T oy = ny_d * camera.focal_px_y + camera.principal_point_y;
+                obs_x_min = lagomath_gpu::min_val(obs_x_min, ox);
+                obs_x_max = lagomath_gpu::max_val(obs_x_max, ox);
+                obs_y_min = lagomath_gpu::min_val(obs_y_min, oy);
+                obs_y_max = lagomath_gpu::max_val(obs_y_max, oy);
             }
+        };
+
+        for (int ss = 0; ss <= steps_x; ++ss) {
+            const T sx = walk_x_min + static_cast<T>(ss) * dx;
+            sample_pt(sx, walk_y_min);
+            sample_pt(sx, walk_y_max);
+        }
+        for (int ss = 1; ss < steps_y; ++ss) {
+            const T sy = walk_y_min + static_cast<T>(ss) * dy;
+            sample_pt(walk_x_min, sy);
+            sample_pt(walk_x_max, sy);
+        }
+
+        if (obs_x_min > obs_x_max || obs_y_min > obs_y_max) {
+            bounds_out[elem_idx] = out;
+            return;
         }
         obs_x_min -= static_cast<T>(1.0);
         obs_x_max += static_cast<T>(1.0);

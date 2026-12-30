@@ -101,10 +101,21 @@ pub fn build(b: *std.Build) void {
         "-MF",
     });
     _ = compile_hip.addDepFileOutputArg("riley_hip.d");
+    const newton_robust_def: []const u8 = if (newton_solver_opt == .robust)
+        "-DRILEY_HIP_NEWTON_ROBUST=1"
+    else
+        "-DRILEY_HIP_NEWTON_ROBUST=0";
+    const tol_fast_def: []const u8 = if (tol_tuning_opt == .fast)
+        "-DRILEY_HIP_TOL_FAST=1"
+    else
+        "-DRILEY_HIP_TOL_FAST=0";
+
     compile_hip.addArgs(&.{
         b.fmt("--offload-arch={s}", .{gpu_arch}),
         b.fmt("-I{s}", .{rocm_inc}),
         "-Isrc/rileygpu/hip",
+        newton_robust_def,
+        tol_fast_def,
     });
     compile_hip.addFileArg(b.path("src/rileygpu/hip/riley_hip.hip"));
     compile_hip.addArg("-o");
@@ -308,4 +319,16 @@ pub fn build(b: *std.Build) void {
         const step = b.step(entry.step_name, entry.description);
         step.dependOn(&run_test.step);
     }
+
+    const docs_obj = b.addObject(.{
+        .name = "rileygpu-docs",
+        .root_module = rileygpu_mod,
+    });
+    const install_docs = b.addInstallDirectory(.{
+        .source_dir = docs_obj.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    const docs_step = b.step("docs", "Generate Zig autodoc for rileygpu");
+    docs_step.dependOn(&install_docs.step);
 }

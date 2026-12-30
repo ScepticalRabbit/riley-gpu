@@ -63,6 +63,9 @@ extern "C" {
 #define RILEY_HIP_NORMAL_NONE 0
 #define RILEY_HIP_NORMAL_PER_ELEM_NODE 1
 #define RILEY_HIP_NORMAL_PER_NODE 2
+#define RILEY_HIP_NORMAL_EXACT 3
+#define RILEY_HIP_NORMAL_AVG 4
+#define RILEY_HIP_NORMAL_ANGLE_AVG 5
 
 // Function coordinate mode tags
 #define RILEY_HIP_COORD_UV 0
@@ -74,6 +77,32 @@ extern "C" {
 #define RILEY_HIP_SOLVER_SINGLEROOT 0
 #define RILEY_HIP_SOLVER_MULTIROOT_FAST 1
 #define RILEY_HIP_SOLVER_MULTIROOT_ROBUST 2
+
+// Single-root adaptive hull mode tags
+#define RILEY_HIP_HULL_OFF 0
+#define RILEY_HIP_HULL_BINNING_ONLY 1
+#define RILEY_HIP_HULL_BIN_AND_PRE_NEWTON 2
+
+// Single-root adaptive hull fallback tags
+#define RILEY_HIP_HULL_FALLBACK_NONE 0
+#define RILEY_HIP_HULL_FALLBACK_CONVEX 1
+
+// Edge function evaluation mode tags
+#define RILEY_HIP_EDGE_ON_THE_FLY 0
+#define RILEY_HIP_EDGE_PRE_CALC 1
+
+// Single-root Newton seed mode tags
+#define RILEY_HIP_SEED_CENTROID 0
+#define RILEY_HIP_SEED_HULL 1
+
+// Multi-root patch certificate tags
+#define RILEY_HIP_PATCH_CERT_BERNSTEIN 0
+#define RILEY_HIP_PATCH_CERT_SOLZHU 1
+
+// Subpixel buffer mode tags matching rasterconfig.BufferMode
+#define RILEY_HIP_BUFFER_TILE_LOCAL 0
+#define RILEY_HIP_BUFFER_GLOBAL_SUBPX_FULL 1
+#define RILEY_HIP_BUFFER_GLOBAL_SUBPX_STRIPE 2
 
 // Distortion model tags
 #define RILEY_HIP_DISTORT_NONE 0
@@ -135,6 +164,17 @@ typedef struct RileyHipCameraF64 {
     uint32_t sub_sample;
     uint32_t tile_size;
     uint32_t solver_mode;
+    uint32_t hull_mode;
+    uint32_t hull_fallback;
+    uint32_t oneroot_edge_fun_mode;
+    uint32_t oneroot_seed_mode;
+    uint32_t multiroot_patch_cert;
+    uint32_t multiroot_edge_fun_mode;
+    uint32_t buffer_mode;
+    uint32_t stripe_size_override;
+    uint32_t stripe_size_min;
+    uint32_t stripe_size_max;
+    uint32_t has_ideal_sensor_bounds;
     uint32_t out_channels;
     uint32_t distort_type;
     uint32_t distort_has_tilt;
@@ -158,6 +198,12 @@ typedef struct RileyHipCameraF64 {
     double principal_point_x;
     double principal_point_y;
     double background_value;
+    double distort_edge_spacing_px;
+    double nodal_bbox_padding_fraction;
+    double ideal_sensor_x_min;
+    double ideal_sensor_x_max;
+    double ideal_sensor_y_min;
+    double ideal_sensor_y_max;
     double world_to_cam_mat[16];
     double distort_k[6];
     double distort_p[2];
@@ -173,6 +219,17 @@ typedef struct RileyHipCameraF32 {
     uint32_t sub_sample;
     uint32_t tile_size;
     uint32_t solver_mode;
+    uint32_t hull_mode;
+    uint32_t hull_fallback;
+    uint32_t oneroot_edge_fun_mode;
+    uint32_t oneroot_seed_mode;
+    uint32_t multiroot_patch_cert;
+    uint32_t multiroot_edge_fun_mode;
+    uint32_t buffer_mode;
+    uint32_t stripe_size_override;
+    uint32_t stripe_size_min;
+    uint32_t stripe_size_max;
+    uint32_t has_ideal_sensor_bounds;
     uint32_t out_channels;
     uint32_t distort_type;
     uint32_t distort_has_tilt;
@@ -196,6 +253,12 @@ typedef struct RileyHipCameraF32 {
     float principal_point_x;
     float principal_point_y;
     float background_value;
+    float distort_edge_spacing_px;
+    float nodal_bbox_padding_fraction;
+    float ideal_sensor_x_min;
+    float ideal_sensor_x_max;
+    float ideal_sensor_y_min;
+    float ideal_sensor_y_max;
     float world_to_cam_mat[16];
     float distort_k[6];
     float distort_p[2];
@@ -383,9 +446,11 @@ typedef struct RileyHipMeshF64 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t normal_groups_num;
     const double *coords_xyz;
     const double *disp_frame_xyz;
     const uint32_t *connect;
+    const uint32_t *normal_groups;
     const double *shader_field;
     const double *uv_coords;
     const double *normals_xyz;
@@ -416,9 +481,11 @@ typedef struct RileyHipMeshF32 {
     uint32_t tex_cols;
     uint32_t tex_chans;
     uint32_t tex_samp;
+    uint32_t normal_groups_num;
     const float *coords_xyz;
     const float *disp_frame_xyz;
     const uint32_t *connect;
+    const uint32_t *normal_groups;
     const float *shader_field;
     const float *uv_coords;
     const float *normals_xyz;
@@ -434,6 +501,17 @@ typedef struct RileyHipMeshF32 {
     float shader_output_offset;
     const RileyHipShaderPipeF32 *shader_pipe;
 } RileyHipMeshF32;
+
+typedef struct RileyHipFrameTiming {
+    double upload_ns;
+    double geom_ns;
+    double binning_ns;
+    double raster_ns;
+    double psf_ns;
+    double download_ns;
+} RileyHipFrameTiming;
+
+typedef struct RileyHipSceneHandle RileyHipSceneHandle;
 
 int riley_hip_smoke_add_f64(
     const double *lhs,
@@ -462,6 +540,42 @@ int riley_hip_raster_frame_f32(
     size_t meshes_num,
     float *image_out
 );
+
+int riley_hip_scene_create_f64(
+    const RileyHipMeshF64 *meshes,
+    size_t meshes_num,
+    RileyHipSceneHandle **out_handle
+);
+
+int riley_hip_scene_raster_frame_f64(
+    RileyHipSceneHandle *handle,
+    const RileyHipCameraF64 *camera,
+    const uint32_t *active_mesh_indices,
+    const RileyHipMeshF64 *meshes,
+    size_t active_meshes_num,
+    double *image_out,
+    RileyHipFrameTiming *timing_out
+);
+
+void riley_hip_scene_destroy_f64(RileyHipSceneHandle *handle);
+
+int riley_hip_scene_create_f32(
+    const RileyHipMeshF32 *meshes,
+    size_t meshes_num,
+    RileyHipSceneHandle **out_handle
+);
+
+int riley_hip_scene_raster_frame_f32(
+    RileyHipSceneHandle *handle,
+    const RileyHipCameraF32 *camera,
+    const uint32_t *active_mesh_indices,
+    const RileyHipMeshF32 *meshes,
+    size_t active_meshes_num,
+    float *image_out,
+    RileyHipFrameTiming *timing_out
+);
+
+void riley_hip_scene_destroy_f32(RileyHipSceneHandle *handle);
 
 #ifdef __cplusplus
 }

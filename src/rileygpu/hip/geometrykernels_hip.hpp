@@ -8,9 +8,18 @@
 #define RILEY_GEOMETRYKERNELS_HIP_HPP
 
 #include <hip/hip_runtime.h>
+#include <math.h>
 #include <type_traits>
 #include "lagomath_hip.hpp"
 #include "luca_hip.hpp"
+
+#ifndef RILEY_HIP_NEWTON_ROBUST
+#define RILEY_HIP_NEWTON_ROBUST 0
+#endif
+
+#ifndef RILEY_HIP_TOL_FAST
+#define RILEY_HIP_TOL_FAST 0
+#endif
 
 namespace riley_gpu {
 
@@ -24,7 +33,9 @@ struct TolParams {
     static constexpr T PROJECTIVE_Z_MIN =
         std::is_same<T, double>::value ? static_cast<T>(1e-12) : static_cast<T>(1e-9);
     static constexpr T NEWTON_NORM_RESID =
-        std::is_same<T, double>::value ? static_cast<T>(3e-11) : static_cast<T>(1.5e-5);
+        std::is_same<T, double>::value
+            ? static_cast<T>(RILEY_HIP_TOL_FAST ? 3e-10 : 3e-11)
+            : static_cast<T>(1.5e-5);
     static constexpr T NEWTON_STAG_NORM_RESID =
         std::is_same<T, double>::value ? static_cast<T>(1e-10) : static_cast<T>(7.5e-5);
     static constexpr T NEWTON_REL_DET =
@@ -118,7 +129,6 @@ __device__ __forceinline__ bool solve_tri3_hyperb(
     }
 
     inv_z_out = inv_z;
-    // Perspective-correct parent coordinates (xi = N1_world, eta = N2_world).
     const T z_interp = static_cast<T>(1.0) / inv_z;
     xi_out = (w1 / node_z[1]) * z_interp;
     eta_out = (w2 / node_z[2]) * z_interp;
@@ -136,10 +146,12 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
     const T y_offset,
     const T xi_seed,
     const T eta_seed,
+    const bool use_progress_rule,
     T weights_out[N],
     T &inv_z_out,
     T &xi_out,
-    T &eta_out
+    T &eta_out,
+    T &norm_resid_out
 ) {
     const T targ_x = pixel_x - x_offset;
     const T targ_y = pixel_y - y_offset;
@@ -147,17 +159,32 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
     const T strict_resid_norm_tol = TolParams<T>::NEWTON_NORM_RESID;
     const T relaxed_resid_norm_tol = TolParams<T>::NEWTON_STAG_NORM_RESID;
     const T abs_det_tol = TolParams<T>::NEWTON_REL_DET;
+    const T rel_det_tol_sq = abs_det_tol * abs_det_tol;
     const T eps = TolParams<T>::NEWTON_PARA_DOM;
     const T step_abs = TolParams<T>::NEWTON_STEP_ABS;
     const T step_rel = TolParams<T>::NEWTON_STEP_REL;
     const T max_para_step = TolParams<T>::NEWTON_MAX_PARA_STEP;
 
-    constexpr bool USE_COMPWISE_RESID = std::is_same<T, double>::value;
-    constexpr bool USE_RELAXED_RESID = std::is_same<T, float>::value;
-    constexpr bool LIM_PARA_STEP = std::is_same<T, float>::value;
+    constexpr bool ROBUST_MODE = (RILEY_HIP_NEWTON_ROBUST != 0);
+    constexpr bool USE_COMPWISE_RESID = (!ROBUST_MODE) && std::is_same<T, double>::value;
+    constexpr bool USE_RELAXED_RESID = ROBUST_MODE || std::is_same<T, float>::value;
+    constexpr bool LIM_PARA_STEP = ROBUST_MODE || std::is_same<T, float>::value;
 
     T xi = xi_seed;
     T eta = eta_seed;
+    T xi_prev = xi;
+    T eta_prev = eta;
+    T xi_two_back = static_cast<T>(0.0);
+    T eta_two_back = static_cast<T>(0.0);
+    bool has_two_back = false;
+
+    // NewtonProgress stagnation checkpointing for multiroot_robust in f64 fast mode.
+    constexpr int GUARANTEED_ITERS = 16;
+    constexpr int CHECKPOINT_WINDOW = 8;
+    constexpr T MIN_IMPROVEMENT = static_cast<T>(0.25);
+    const bool enable_progress =
+        (!ROBUST_MODE) && std::is_same<T, double>::value && use_progress_rule;
+    T checkpoint_resid = static_cast<T>(1e30);
 
     T term_x[N];
     T term_y[N];
@@ -192,8 +219,18 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
             jac_22 = fma(deriv_eta[nn], term_y[nn], jac_22);
         }
 
+        if constexpr (ROBUST_MODE) {
+            if (!isfinite(resid_x) || !isfinite(resid_y) || !isfinite(interp_w) ||
+                !isfinite(jac_11) || !isfinite(jac_12) ||
+                !isfinite(jac_21) || !isfinite(jac_22))
+            {
+                return false;
+            }
+        }
+
         const T w_abs = lagomath_gpu::abs_val(interp_w);
         const T strict_w_scaled_tol = w_abs * strict_resid_norm_tol;
+        const T resid_sq = resid_x * resid_x + resid_y * resid_y;
 
         bool strict_resid = false;
         if constexpr (USE_COMPWISE_RESID) {
@@ -202,7 +239,6 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
                 lagomath_gpu::abs_val(resid_x) <= strict_w_scaled_tol &&
                 lagomath_gpu::abs_val(resid_y) <= strict_w_scaled_tol;
         } else {
-            const T resid_sq = resid_x * resid_x + resid_y * resid_y;
             strict_resid =
                 w_abs > static_cast<T>(0.0) &&
                 resid_sq <= strict_w_scaled_tol * strict_w_scaled_tol;
@@ -215,7 +251,23 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
             inv_z_out = static_cast<T>(1.0) / interp_w;
             xi_out = xi;
             eta_out = eta;
+            norm_resid_out = sqrt(resid_sq) / w_abs;
             return true;
+        }
+
+        if (enable_progress && w_abs > static_cast<T>(0.0)) {
+            const T cur_norm = sqrt(resid_sq) / w_abs;
+            const int iter_num = ii + 1;
+            if (iter_num == GUARANTEED_ITERS - CHECKPOINT_WINDOW) {
+                checkpoint_resid = cur_norm;
+            } else if (iter_num >= GUARANTEED_ITERS &&
+                       ((iter_num - GUARANTEED_ITERS) % CHECKPOINT_WINDOW) == 0)
+            {
+                if (cur_norm > checkpoint_resid * (static_cast<T>(1.0) - MIN_IMPROVEMENT)) {
+                    return false;
+                }
+                checkpoint_resid = cur_norm;
+            }
         }
 
         if (ii + 1 == ITER_MAX) {
@@ -223,8 +275,16 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
         }
 
         const T det = fma(jac_11, jac_22, -(jac_12 * jac_21));
-        if (lagomath_gpu::abs_val(det) <= abs_det_tol) {
-            return false;
+        if constexpr (ROBUST_MODE) {
+            const T col_xi_sq = fma(jac_11, jac_11, jac_21 * jac_21);
+            const T col_eta_sq = fma(jac_12, jac_12, jac_22 * jac_22);
+            if (!isfinite(det) || det * det <= rel_det_tol_sq * col_xi_sq * col_eta_sq) {
+                return false;
+            }
+        } else {
+            if (lagomath_gpu::abs_val(det) <= abs_det_tol) {
+                return false;
+            }
         }
 
         const T inv_det = static_cast<T>(1.0) / det;
@@ -233,7 +293,6 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
 
         if constexpr (USE_RELAXED_RESID) {
             const T relaxed_w_scaled_tol = w_abs * relaxed_resid_norm_tol;
-            const T resid_sq = resid_x * resid_x + resid_y * resid_y;
             const bool relaxed_resid =
                 w_abs > static_cast<T>(0.0) &&
                 resid_sq <= relaxed_w_scaled_tol * relaxed_w_scaled_tol;
@@ -259,6 +318,7 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
                 inv_z_out = static_cast<T>(1.0) / interp_w;
                 xi_out = xi;
                 eta_out = eta;
+                norm_resid_out = sqrt(resid_sq) / w_abs;
                 return true;
             }
         }
@@ -275,8 +335,27 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
             }
         }
 
-        xi -= step_xi;
-        eta -= step_eta;
+        T next_xi = xi - step_xi;
+        T next_eta = eta - step_eta;
+        if constexpr (ROBUST_MODE) {
+            if (has_two_back) {
+                const T d_osc_x = lagomath_gpu::abs_val(next_xi - xi_two_back);
+                const T d_osc_y = lagomath_gpu::abs_val(next_eta - eta_two_back);
+                if (d_osc_x <= step_abs && d_osc_y <= step_abs) {
+                    next_xi = static_cast<T>(0.5) * (xi + next_xi);
+                    next_eta = static_cast<T>(0.5) * (eta + next_eta);
+                }
+            }
+            if (ii >= 1) {
+                xi_two_back = xi_prev;
+                eta_two_back = eta_prev;
+                has_two_back = true;
+            }
+            xi_prev = xi;
+            eta_prev = eta;
+        }
+        xi = next_xi;
+        eta = next_eta;
     }
 
     return false;
@@ -291,156 +370,21 @@ __device__ __forceinline__ bool solve_high_ord_newton(
     const T pixel_y,
     const T x_offset,
     const T y_offset,
+    const T xi_seed,
+    const T eta_seed,
     T weights_out[N],
     T &inv_z_out,
     T &xi_out,
     T &eta_out
 ) {
-    const T xi_seed = (N == 6)
-        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
-        : static_cast<T>(0.0);
-    const T eta_seed = (N == 6)
-        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
-        : static_cast<T>(0.0);
+    T norm_resid = static_cast<T>(0.0);
     return solve_high_ord_newton_seeded<T, N, ITER_MAX>(
         node_x, node_y, node_w,
         pixel_x, pixel_y, x_offset, y_offset,
         xi_seed, eta_seed,
-        weights_out, inv_z_out, xi_out, eta_out
+        false,
+        weights_out, inv_z_out, xi_out, eta_out, norm_resid
     );
-}
-
-template <typename T, int N>
-__device__ __forceinline__ void get_multiroot_seed(
-    const int seed_idx,
-    T &xi_out,
-    T &eta_out
-) {
-    constexpr T CENTER = (N == 6)
-        ? (static_cast<T>(1.0) / static_cast<T>(3.0))
-        : static_cast<T>(0.0);
-    constexpr T CONTRACT = static_cast<T>(0.95);
-
-    T px = CENTER;
-    T py = CENTER;
-
-    if constexpr (N == 4) {
-        const T parents[4][2] = {
-            { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
-        };
-        if (seed_idx < 4) {
-            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
-            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
-        } else if (seed_idx < 8) {
-            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 4][0]);
-            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 4][1]);
-        }
-    } else if constexpr (N == 6) {
-        const T parents[6][2] = {
-            { 0, 0 }, { 1, 0 }, { 0, 1 },
-            { static_cast<T>(0.5), 0 },
-            { static_cast<T>(0.5), static_cast<T>(0.5) },
-            { 0, static_cast<T>(0.5) }
-        };
-        if (seed_idx < 6) {
-            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
-            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
-        } else if (seed_idx < 12) {
-            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 6][0]);
-            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 6][1]);
-        }
-    } else if constexpr (N == 8 || N == 9) {
-        const T parents[8][2] = {
-            { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 },
-            { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 }
-        };
-        if (seed_idx < 8) {
-            px = CENTER + CONTRACT * (parents[seed_idx][0] - CENTER);
-            py = CENTER + CONTRACT * (parents[seed_idx][1] - CENTER);
-        } else if (seed_idx < 16) {
-            px = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 8][0]);
-            py = static_cast<T>(0.5) * (CENTER + parents[seed_idx - 8][1]);
-        }
-    }
-
-    xi_out = px;
-    eta_out = py;
-}
-
-template <typename T, int N, int ITER_MAX>
-__device__ __forceinline__ bool solve_high_ord_multiroot(
-    const T node_x[N],
-    const T node_y[N],
-    const T node_w[N],
-    const T pixel_x,
-    const T pixel_y,
-    const T x_offset,
-    const T y_offset,
-    T weights_out[N],
-    T &inv_z_out,
-    T &xi_out,
-    T &eta_out
-) {
-    constexpr int NUM_SEEDS = (N == 4) ? 9 : ((N == 6) ? 13 : 17);
-    bool found = false;
-    T best_inv_z = static_cast<T>(0.0);
-    T cand_weights[N];
-
-    auto try_seed = [&](const T xi_seed, const T eta_seed) {
-        T cand_inv_z = static_cast<T>(0.0);
-        T cand_xi = static_cast<T>(0.0);
-        T cand_eta = static_cast<T>(0.0);
-
-        if (solve_high_ord_newton_seeded<T, N, ITER_MAX>(
-                node_x, node_y, node_w,
-                pixel_x, pixel_y, x_offset, y_offset,
-                xi_seed, eta_seed,
-                cand_weights, cand_inv_z, cand_xi, cand_eta))
-        {
-            if (!found || cand_inv_z > best_inv_z) {
-                found = true;
-                best_inv_z = cand_inv_z;
-                xi_out = cand_xi;
-                eta_out = cand_eta;
-                #pragma unroll
-                for (int nn = 0; nn < N; ++nn) {
-                    weights_out[nn] = cand_weights[nn];
-                }
-            }
-        }
-    };
-
-    for (int ss = 0; ss < NUM_SEEDS; ++ss) {
-        T xi_seed = static_cast<T>(0.0);
-        T eta_seed = static_cast<T>(0.0);
-        get_multiroot_seed<T, N>(ss, xi_seed, eta_seed);
-        try_seed(xi_seed, eta_seed);
-    }
-
-    if constexpr (N == 6) {
-        for (int jj = 0; jj <= 4; ++jj) {
-            const T eta_s = static_cast<T>(jj) * static_cast<T>(0.24) + static_cast<T>(0.02);
-            for (int ii = 0; ii <= 4 - jj; ++ii) {
-                const T xi_s = static_cast<T>(ii) * static_cast<T>(0.24) + static_cast<T>(0.02);
-                if (xi_s + eta_s <= static_cast<T>(0.99)) {
-                    try_seed(xi_s, eta_s);
-                }
-            }
-        }
-    } else if constexpr (N == 4 || N == 8 || N == 9) {
-        for (int jj = 0; jj < 5; ++jj) {
-            const T eta_s = static_cast<T>(-0.9) + static_cast<T>(jj) * static_cast<T>(0.45);
-            for (int ii = 0; ii < 5; ++ii) {
-                const T xi_s = static_cast<T>(-0.9) + static_cast<T>(ii) * static_cast<T>(0.45);
-                try_seed(xi_s, eta_s);
-            }
-        }
-    }
-
-    if (found) {
-        inv_z_out = best_inv_z;
-    }
-    return found;
 }
 
 } // namespace riley_gpu

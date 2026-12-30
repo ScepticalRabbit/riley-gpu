@@ -133,6 +133,8 @@ fn checkFunctionBuiltinsGold(allocator: std.mem.Allocator, io: std.Io) !void {
         const normal_inp: luca.NormalInput = if (is_lamb) .{ .avg = null } else .none;
         const norm_tag = if (is_lamb) "normavg" else "normnone";
 
+        const func_params = luca.shaderfunc.normFuncShaderParams(builtin, .{});
+
         // Mono check
         const mono_meshes = [_]luca.MeshInput{
             .{
@@ -143,6 +145,7 @@ fn checkFunctionBuiltinsGold(allocator: std.mem.Allocator, io: std.Io) !void {
                 .disp = scene.sphere_disp,
                 .shaders = .{ .mono_direct = .{ .func = .{
                     .builtin = builtin,
+                    .params = func_params,
                     .coord_mode = .para,
                 } } },
             },
@@ -154,6 +157,7 @@ fn checkFunctionBuiltinsGold(allocator: std.mem.Allocator, io: std.Io) !void {
                 .disp = scene.cylinder_disp,
                 .shaders = .{ .mono_direct = .{ .func = .{
                     .builtin = builtin,
+                    .params = func_params,
                     .coord_mode = .para,
                 } } },
             },
@@ -192,6 +196,7 @@ fn checkFunctionBuiltinsGold(allocator: std.mem.Allocator, io: std.Io) !void {
         const rgb_stages = [_]luca.ShaderPipeStageInput{.{ .shader = .{
             .shader = .{ .func_rgb = .{
                 .builtin = builtin,
+                .params = func_params,
                 .coord_mode = .para,
             } },
             .register_dest = .{ .kind = .channel, .index = 0 },
@@ -308,6 +313,7 @@ fn checkElementalAndIndexedUVs(allocator: std.mem.Allocator, io: std.Io) !void {
             .shaders = .{ .mono_direct = .{ .func = .{
                 .uvs = uv_layout,
                 .builtin = .linear,
+                .params = .{ .settings = .{ .linear = .{} } },
                 .coord_mode = .uv,
             } } },
         };

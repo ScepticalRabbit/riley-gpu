@@ -257,51 +257,68 @@ __device__ __forceinline__ void eval_resolver_device(
                 const ResolverOpDevice<T> &op = pipe.expr_ops[ii];
                 switch (op.op_kind) {
                     case RILEY_HIP_OP_LOAD:
-                        stack[depth++] = (op.reg_kind == RILEY_HIP_REG_CONSTANT)
-                            ? pipe.expr_consts[op.reg_idx]
-                            : regs.get(op.reg_kind, op.reg_idx, pipe.constants);
+                        if (depth < RILEY_HIP_PIPE_MAX_STACK) {
+                            stack[depth++] = (op.reg_kind == RILEY_HIP_REG_CONSTANT)
+                                ? pipe.expr_consts[op.reg_idx]
+                                : regs.get(op.reg_kind, op.reg_idx, pipe.constants);
+                        }
                         break;
                     case RILEY_HIP_OP_ADD:
-                        --depth;
-                        stack[depth - 1] += stack[depth];
+                        if (depth >= 2u) {
+                            --depth;
+                            stack[depth - 1] += stack[depth];
+                        }
                         break;
                     case RILEY_HIP_OP_SUBTRACT:
-                        --depth;
-                        stack[depth - 1] -= stack[depth];
+                        if (depth >= 2u) {
+                            --depth;
+                            stack[depth - 1] -= stack[depth];
+                        }
                         break;
                     case RILEY_HIP_OP_MULTIPLY:
-                        --depth;
-                        stack[depth - 1] *= stack[depth];
+                        if (depth >= 2u) {
+                            --depth;
+                            stack[depth - 1] *= stack[depth];
+                        }
                         break;
                     case RILEY_HIP_OP_DIVIDE:
-                        --depth;
-                        stack[depth - 1] /= stack[depth];
+                        if (depth >= 2u) {
+                            --depth;
+                            stack[depth - 1] /= stack[depth];
+                        }
                         break;
-                    case RILEY_HIP_OP_POWER4: {
-                        const T v = stack[depth - 1];
-                        stack[depth - 1] = (v * v) * (v * v);
+                    case RILEY_HIP_OP_POWER4:
+                        if (depth >= 1u) {
+                            const T v = stack[depth - 1];
+                            stack[depth - 1] = (v * v) * (v * v);
+                        }
                         break;
-                    }
                     case RILEY_HIP_OP_CLAMP01:
-                        stack[depth - 1] = lagomath_gpu::min_val(
-                            static_cast<T>(1.0),
-                            lagomath_gpu::max_val(static_cast<T>(0.0), stack[depth - 1])
-                        );
+                        if (depth >= 1u) {
+                            stack[depth - 1] = lagomath_gpu::min_val(
+                                static_cast<T>(1.0),
+                                lagomath_gpu::max_val(static_cast<T>(0.0), stack[depth - 1])
+                            );
+                        }
                         break;
                     case RILEY_HIP_OP_CLAMP:
-                        stack[depth - 1] = lagomath_gpu::min_val(
-                            op.p1,
-                            lagomath_gpu::max_val(op.p0, stack[depth - 1])
-                        );
+                        if (depth >= 1u) {
+                            stack[depth - 1] = lagomath_gpu::min_val(
+                                op.p1,
+                                lagomath_gpu::max_val(op.p0, stack[depth - 1])
+                            );
+                        }
                         break;
                     case RILEY_HIP_OP_LUT:
-                        stack[depth - 1] = sample_lut_device<T>(
-                            pipe.luts[op.reg_idx], stack[depth - 1]
-                        );
+                        if (depth >= 1u) {
+                            stack[depth - 1] = sample_lut_device<T>(
+                                pipe.luts[op.reg_idx], stack[depth - 1]
+                            );
+                        }
                         break;
                     case RILEY_HIP_OP_STORE:
-                        if (op.reg_idx < out_channels) {
-                            out_vals[op.reg_idx] = stack[0];
+                        if (depth >= 1u && op.reg_idx < out_channels) {
+                            out_vals[op.reg_idx] = stack[depth - 1];
                         }
                         depth = 0;
                         break;

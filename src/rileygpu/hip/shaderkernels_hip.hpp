@@ -13,6 +13,8 @@
 #include "textureops_hip.hpp"
 #include "speckleops_hip.hpp"
 #include "shaderpipe_hip.hpp"
+#include "hulladaptive_hip.hpp"
+#include "hullmultiroot_hip.hpp"
 
 namespace riley_gpu {
 
@@ -49,6 +51,9 @@ struct MeshDeviceView {
     T shader_output_gain;
     T shader_output_offset;
     const ShaderPipeDevice<T> *shader_pipe;
+    const SingleRootHullDevice<T> *sr_hulls;
+    const MultiRootLeavesDevice<T> *mr_leaves;
+    const Tri3OptPrecalcDevice<T> *tri3opt_pre;
 };
 
 template <typename T>
@@ -546,8 +551,11 @@ __device__ __forceinline__ void shade_hit_fragment(
                     vals[cc] = regs.get(st.src_reg_kind, st.src_reg_idx + cc, pipe.constants);
                     sq += vals[cc] * vals[cc];
                 }
-                const T inv_n = (sq > static_cast<T>(0.0))
-                    ? (static_cast<T>(1.0) / sqrt(sq))
+                constexpr T NORM_MAG_TOL =
+                    (sizeof(T) == 4) ? static_cast<T>(1e-8) : static_cast<T>(1e-12);
+                const T mag = sqrt(sq);
+                const T inv_n = (mag > NORM_MAG_TOL)
+                    ? (static_cast<T>(1.0) / mag)
                     : static_cast<T>(0.0);
                 for (uint32_t cc = 0; cc < comps && cc < 3u; ++cc) {
                     regs.set(st.dst_reg_kind, st.dst_reg_idx + cc, vals[cc] * inv_n);

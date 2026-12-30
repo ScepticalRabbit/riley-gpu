@@ -30,6 +30,13 @@ pub const default_newton_solver_mode: NewtonSolverMode =
 pub const default_tol_tuning: TolTuning =
     @field(TolTuning, @tagName(build_options.tol_tuning));
 
+pub const ShaderPipeConfig = struct {
+    max_stages: comptime_int = 8,
+    max_registers: comptime_int = 16,
+    max_ops: comptime_int = 64,
+    max_stack: comptime_int = 16,
+};
+
 pub const EdgeTol = struct {
     tri_weight_inclusion: Scal = 1e-9,
 };
@@ -69,6 +76,12 @@ pub const DistortTol = struct {
     tilt_identity: Scal = 1e-12,
 };
 
+pub const NewtonSeedTol = struct {
+    det: Scal = 1e-10,
+    para_dom: Scal = 1e-5,
+    resid_sq: Scal = 1e-4,
+};
+
 pub const GeometryTol = struct {
     depth_buff_inv_z_cmp: Scal = 1e-12,
 };
@@ -84,6 +97,7 @@ pub const Tol = struct {
     normals: NormalTol = .{},
     newton: NewtonTol = .{},
     distort: DistortTol = .{},
+    newton_seed: NewtonSeedTol = .{},
     geometry: GeometryTol = .{},
     image: ImageTol = .{},
 };
@@ -128,6 +142,11 @@ pub const tol_f32: Tol = .{
         .det = 1e-7,
         .tilt_identity = 1e-12,
     },
+    .newton_seed = .{
+        .det = 1e-6,
+        .para_dom = 5e-4,
+        .resid_sq = 1e-2,
+    },
     .geometry = .{
         .depth_buff_inv_z_cmp = 1e-8,
     },
@@ -137,6 +156,7 @@ pub const tol_f32: Tol = .{
 };
 
 pub const BuildConfig = struct {
+    shaderpipe: ShaderPipeConfig = .{},
     precision: type = F,
     newton_solver_mode: NewtonSolverMode = default_newton_solver_mode,
     tol_tuning: TolTuning = default_tol_tuning,
@@ -144,6 +164,9 @@ pub const BuildConfig = struct {
     max_image_channels: comptime_int = 8,
     raster_newton_iter_max: comptime_int = 10,
     multiroot_newton_iter_max: comptime_int = 24,
+    multiroot_seed_contraction: F = 0.95,
+    multiroot_dual_corner_contractions: [2]F = .{ 0.75, 0.99 },
+    distort_newton_iter_max: comptime_int = 15,
     save_frame_buff_count: comptime_int = 3,
     tol: Tol = defaultTolForPrecision(F),
 };
