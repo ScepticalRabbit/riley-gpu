@@ -544,16 +544,17 @@ pub fn rasterAdvancedIntoGPU(
     defer save_overlap.deinit(outer_alloc);
 
     const time_end_setup = report.timestamp(user_io, config.report_perf);
+    const setup_total_ns: F = @floatFromInt(
+        time_start_render.durationTo(time_end_setup).raw.nanoseconds,
+    );
+    const setup_h2d_ns: F = @floatCast(gpu_scene.setup_h2d_ns);
     var end_to_end_times = report.EndToEndTimes{
         .subtess_time = @floatFromInt(
             time_start_subtess.durationTo(time_end_subtess).raw.nanoseconds,
         ),
-        .setup_time = @floatFromInt(
-            time_start_render.durationTo(time_end_setup).raw.nanoseconds,
-        ),
-        .setup_other_time = @floatFromInt(
-            time_start_render.durationTo(time_end_setup).raw.nanoseconds,
-        ),
+        .setup_time = setup_total_ns,
+        .setup_h2d_time = setup_h2d_ns,
+        .setup_other_time = @max(0.0, setup_total_ns - setup_h2d_ns),
     };
     const time_start_dispatch = report.timestamp(user_io, config.report_perf);
 
@@ -672,6 +673,7 @@ pub fn rasterAdvancedIntoGPU(
                         .save_frame = save_ns,
                         .active_time = active_ns,
                         .latency_time = active_ns,
+                        .gpu_setup_h2d_ns = setup_h2d_ns,
                         .gpu_upload_ns = @floatCast(gpu_timing.upload_ns),
                         .gpu_geom_ns = @floatCast(gpu_timing.geom_ns),
                         .gpu_binning_ns = @floatCast(gpu_timing.binning_ns),

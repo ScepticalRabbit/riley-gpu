@@ -35,6 +35,14 @@ pub const CaseSamples = struct {
     geom_cull_ops_times: []F,
     geom_prep_hulls_shaders_times: []F,
     geom_remap_inds_times: []F,
+    gpu_setup_h2d_times: []F,
+    gpu_frame_h2d_times: []F,
+    gpu_binning_times: []F,
+    gpu_d2h_times: []F,
+    e2e_excl_init_h2d_times: []F,
+    e2e_excl_init_h2d_tpx_vals: []F,
+    e2e_geom_tpx_vals: []F,
+    e2e_geom_excl_init_h2d_tpx_vals: []F,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -63,6 +71,14 @@ pub const CaseSamples = struct {
             .geom_cull_ops_times = try allocator.alloc(F, runs),
             .geom_prep_hulls_shaders_times = try allocator.alloc(F, runs),
             .geom_remap_inds_times = try allocator.alloc(F, runs),
+            .gpu_setup_h2d_times = try allocator.alloc(F, runs),
+            .gpu_frame_h2d_times = try allocator.alloc(F, runs),
+            .gpu_binning_times = try allocator.alloc(F, runs),
+            .gpu_d2h_times = try allocator.alloc(F, runs),
+            .e2e_excl_init_h2d_times = try allocator.alloc(F, runs),
+            .e2e_excl_init_h2d_tpx_vals = try allocator.alloc(F, runs),
+            .e2e_geom_tpx_vals = try allocator.alloc(F, runs),
+            .e2e_geom_excl_init_h2d_tpx_vals = try allocator.alloc(F, runs),
         };
     }
 
@@ -92,6 +108,14 @@ pub const CaseSamples = struct {
         allocator.free(self.geom_cull_ops_times);
         allocator.free(self.geom_prep_hulls_shaders_times);
         allocator.free(self.geom_remap_inds_times);
+        allocator.free(self.gpu_setup_h2d_times);
+        allocator.free(self.gpu_frame_h2d_times);
+        allocator.free(self.gpu_binning_times);
+        allocator.free(self.gpu_d2h_times);
+        allocator.free(self.e2e_excl_init_h2d_times);
+        allocator.free(self.e2e_excl_init_h2d_tpx_vals);
+        allocator.free(self.e2e_geom_tpx_vals);
+        allocator.free(self.e2e_geom_excl_init_h2d_tpx_vals);
     }
 
     pub fn record(
@@ -132,6 +156,22 @@ pub const CaseSamples = struct {
             result.pipeline_times.geom_prep_hulls_shaders / 1e6;
         self.geom_remap_inds_times[rr] =
             result.pipeline_times.geom_remap_inds / 1e6;
+        self.gpu_setup_h2d_times[rr] =
+            result.pipeline_times.gpu_setup_h2d_ns / 1e6;
+        self.gpu_frame_h2d_times[rr] =
+            result.pipeline_times.gpu_upload_ns / 1e6;
+        self.gpu_binning_times[rr] =
+            result.pipeline_times.gpu_binning_ns / 1e6;
+        self.gpu_d2h_times[rr] =
+            result.pipeline_times.gpu_download_ns / 1e6;
+        self.e2e_excl_init_h2d_times[rr] =
+            result.metrics.e2e_excl_init_h2d_ms;
+        self.e2e_excl_init_h2d_tpx_vals[rr] =
+            result.metrics.e2e_excl_init_h2d_tpx_mpx_s;
+        self.e2e_geom_tpx_vals[rr] =
+            result.metrics.e2e_geom_melems_sec;
+        self.e2e_geom_excl_init_h2d_tpx_vals[rr] =
+            result.metrics.e2e_geom_excl_init_h2d_melems_sec;
     }
 
     pub fn toBenchStats(
@@ -246,6 +286,38 @@ pub const CaseSamples = struct {
             .geom_remap_inds = try common.calcMedianMAD(
                 allocator,
                 self.geom_remap_inds_times,
+            ),
+            .gpu_setup_h2d = try common.calcMedianMAD(
+                allocator,
+                self.gpu_setup_h2d_times,
+            ),
+            .gpu_frame_h2d = try common.calcMedianMAD(
+                allocator,
+                self.gpu_frame_h2d_times,
+            ),
+            .gpu_binning = try common.calcMedianMAD(
+                allocator,
+                self.gpu_binning_times,
+            ),
+            .gpu_d2h = try common.calcMedianMAD(
+                allocator,
+                self.gpu_d2h_times,
+            ),
+            .e2e_excl_init_h2d = try common.calcMedianMAD(
+                allocator,
+                self.e2e_excl_init_h2d_times,
+            ),
+            .e2e_excl_init_h2d_tpx = try common.calcMedianMAD(
+                allocator,
+                self.e2e_excl_init_h2d_tpx_vals,
+            ),
+            .e2e_geom_tpx = try common.calcMedianMAD(
+                allocator,
+                self.e2e_geom_tpx_vals,
+            ),
+            .e2e_geom_excl_init_h2d_tpx = try common.calcMedianMAD(
+                allocator,
+                self.e2e_geom_excl_init_h2d_tpx_vals,
             ),
         };
     }

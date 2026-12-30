@@ -546,7 +546,8 @@ int riley_hip_raster_frame_f32(
 int riley_hip_scene_create_f64(
     const RileyHipMeshF64 *meshes,
     size_t meshes_num,
-    RileyHipSceneHandle **out_handle
+    RileyHipSceneHandle **out_handle,
+    double *setup_h2d_ns_out
 );
 
 int riley_hip_scene_raster_frame_f64(
@@ -564,7 +565,8 @@ void riley_hip_scene_destroy_f64(RileyHipSceneHandle *handle);
 int riley_hip_scene_create_f32(
     const RileyHipMeshF32 *meshes,
     size_t meshes_num,
-    RileyHipSceneHandle **out_handle
+    RileyHipSceneHandle **out_handle,
+    double *setup_h2d_ns_out
 );
 
 int riley_hip_scene_raster_frame_f32(

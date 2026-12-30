@@ -71,6 +71,7 @@ pub const FrameTimes = struct {
     save_frame: F = 0,
     active_time: F = 0,
     latency_time: F = 0,
+    gpu_setup_h2d_ns: F = 0,
     gpu_upload_ns: F = 0,
     gpu_geom_ns: F = 0,
     gpu_binning_ns: F = 0,
@@ -82,6 +83,7 @@ pub const FrameTimes = struct {
 pub const EndToEndTimes = struct {
     subtess_time: F = 0,
     setup_time: F = 0,
+    setup_h2d_time: F = 0,
     setup_other_time: F = 0,
     setup_frame_buff_time: F = 0,
     dispatch_time: F = 0,
@@ -208,6 +210,10 @@ pub fn printFrameReport(
         bench_log.total_elems,
     });
     try writer.print("{s}\nGPU / WALL-CLOCK TIMINGS\n", .{section_break});
+    try writer.print(
+        "GPU Setup H2D                = {d:.3} ms\n",
+        .{ft.gpu_setup_h2d_ns * conv},
+    );
     try writer.print("GPU Upload                   = {d:.3} ms\n", .{ft.gpu_upload_ns * conv});
     try writer.print("GPU Geometry & Hulls         = {d:.3} ms\n", .{ft.gpu_geom_ns * conv});
     try writer.print(

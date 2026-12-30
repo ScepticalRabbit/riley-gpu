@@ -239,8 +239,34 @@ struct PersistentSceneState {
     size_t image_cap = 0;
     hipStream_t cu_stream = nullptr;
     uint32_t cached_cu_count = 0;
+    hipEvent_t ev_geom_start = nullptr;
+    hipEvent_t ev_geom_end = nullptr;
+    hipEvent_t ev_rast_start = nullptr;
+    hipEvent_t ev_rast_end = nullptr;
+    hipEvent_t ev_dl_end = nullptr;
+    bool events_ready = false;
+
+    bool ensure_events() {
+        if (events_ready) return true;
+        if (hipEventCreate(&ev_geom_start) != hipSuccess ||
+            hipEventCreate(&ev_geom_end) != hipSuccess ||
+            hipEventCreate(&ev_rast_start) != hipSuccess ||
+            hipEventCreate(&ev_rast_end) != hipSuccess ||
+            hipEventCreate(&ev_dl_end) != hipSuccess)
+        {
+            return false;
+        }
+        events_ready = true;
+        return true;
+    }
 
     void release() {
+        if (ev_geom_start) { (void)hipEventDestroy(ev_geom_start); ev_geom_start = nullptr; }
+        if (ev_geom_end) { (void)hipEventDestroy(ev_geom_end); ev_geom_end = nullptr; }
+        if (ev_rast_start) { (void)hipEventDestroy(ev_rast_start); ev_rast_start = nullptr; }
+        if (ev_rast_end) { (void)hipEventDestroy(ev_rast_end); ev_rast_end = nullptr; }
+        if (ev_dl_end) { (void)hipEventDestroy(ev_dl_end); ev_dl_end = nullptr; }
+        events_ready = false;
         if (cu_stream != nullptr) {
             (void)hipStreamDestroy(cu_stream);
             cu_stream = nullptr;
@@ -500,8 +526,12 @@ template <typename T, typename CMeshT>
 int create_persistent_scene(
     const CMeshT *meshes_in,
     const size_t meshes_num,
-    PersistentSceneState<T> **out_state
+    PersistentSceneState<T> **out_state,
+    double *setup_h2d_ns_out
 ) {
+    if (setup_h2d_ns_out != nullptr) {
+        *setup_h2d_ns_out = 0.0;
+    }
     if (meshes_in == nullptr || out_state == nullptr || meshes_num == 0) {
         return RILEY_HIP_ERR_INVALID_ARG;
     }
@@ -520,6 +550,7 @@ int create_persistent_scene(
     }
     state->meshes_num = meshes_num;
 
+    double h2d_ns_accum = 0.0;
     for (size_t mm = 0; mm < meshes_num; ++mm) {
         const CMeshT &src = meshes_in[mm];
         PersistentMeshAlloc<T> &dst = state->meshes[mm];
@@ -544,6 +575,7 @@ int create_persistent_scene(
             return RILEY_HIP_ERR_OOM;
         }
 
+        const double t0 = (setup_h2d_ns_out != nullptr) ? now_ns() : 0.0;
         if (hipMemcpy(dst.d_coords_ref, src.coords_xyz, coords_bytes, hipMemcpyHostToDevice) !=
                 hipSuccess ||
             hipMemcpy(dst.d_connect, src.connect, conn_bytes, hipMemcpyHostToDevice) !=
@@ -553,8 +585,14 @@ int create_persistent_scene(
             std::free(state);
             return RILEY_HIP_ERR_RUNTIME;
         }
+        if (setup_h2d_ns_out != nullptr) {
+            h2d_ns_accum += now_ns() - t0;
+        }
     }
 
+    if (setup_h2d_ns_out != nullptr) {
+        *setup_h2d_ns_out = h2d_ns_accum;
+    }
     *out_state = state;
     return RILEY_HIP_OK;
 }
@@ -906,8 +944,12 @@ int run_scene_raster_frame(
     }
 
     const double t_geom_start = do_timing ? now_ns() : 0.0;
+    const bool use_events = do_timing && state->ensure_events();
     if (do_timing) {
         timing_out->upload_ns = t_geom_start - t_upload_start;
+    }
+    if (use_events) {
+        (void)hipEventRecord(state->ev_geom_start, stream);
     }
 
     // Launch geometry, normals, bounds/hulls, and tile count kernels.
@@ -1098,11 +1140,13 @@ int run_scene_raster_frame(
     if (hipGetLastError() != hipSuccess) {
         return RILEY_HIP_ERR_RUNTIME;
     }
-    if (do_timing) {
+    if (use_events) {
+        (void)hipEventRecord(state->ev_geom_end, stream);
+    } else if (do_timing) {
         (void)hipDeviceSynchronize();
     }
     const double t_bin_start = do_timing ? now_ns() : 0.0;
-    if (do_timing) {
+    if (do_timing && !use_events) {
         timing_out->geom_ns = t_bin_start - t_geom_start;
     }
 
@@ -1188,7 +1232,7 @@ int run_scene_raster_frame(
         }
     }
 
-    if (do_timing) {
+    if (do_timing && !use_events) {
         (void)hipDeviceSynchronize();
     }
     const double t_rast_start = do_timing ? now_ns() : 0.0;
@@ -1211,6 +1255,9 @@ int run_scene_raster_frame(
     };
 
     if (camera_in->psf_mode == RILEY_HIP_PSF_NONE) {
+        if (use_events) {
+            (void)hipEventRecord(state->ev_rast_start, stream);
+        }
         const dim3 block(cam.tile_size, cam.tile_size);
         const dim3 grid(tiles_x, tiles_y);
         hipLaunchKernelGGL(
@@ -1227,7 +1274,9 @@ int run_scene_raster_frame(
             state->d_tile_refs,
             state->d_image
         );
-        if (do_timing) {
+        if (use_events) {
+            (void)hipEventRecord(state->ev_rast_end, stream);
+        } else if (do_timing) {
             (void)hipDeviceSynchronize();
             timing_out->raster_ns = now_ns() - t_rast_start;
         }
@@ -1607,15 +1656,47 @@ int run_scene_raster_frame(
     const double t_dl_start = do_timing ? now_ns() : 0.0;
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
-        err = hipMemcpy(
-            image_out,
-            state->d_image,
-            img_count * sizeof(T),
-            hipMemcpyDeviceToHost
-        );
-    }
-    if (do_timing) {
-        timing_out->download_ns = now_ns() - t_dl_start;
+        if (use_events && camera_in->psf_mode == RILEY_HIP_PSF_NONE) {
+            err = hipMemcpyAsync(
+                image_out,
+                state->d_image,
+                img_count * sizeof(T),
+                hipMemcpyDeviceToHost,
+                stream
+            );
+            if (err == hipSuccess) {
+                err = hipEventRecord(state->ev_dl_end, stream);
+            }
+            if (err == hipSuccess) {
+                err = hipEventSynchronize(state->ev_dl_end);
+            }
+            if (err == hipSuccess) {
+                float geom_ms = 0.0f;
+                float rast_ms = 0.0f;
+                float dl_ms = 0.0f;
+                (void)hipEventElapsedTime(&geom_ms, state->ev_geom_start, state->ev_geom_end);
+                (void)hipEventElapsedTime(&rast_ms, state->ev_rast_start, state->ev_rast_end);
+                (void)hipEventElapsedTime(&dl_ms, state->ev_rast_end, state->ev_dl_end);
+                timing_out->geom_ns = static_cast<double>(geom_ms) * 1.0e6;
+                timing_out->raster_ns = static_cast<double>(rast_ms) * 1.0e6;
+                timing_out->download_ns = static_cast<double>(dl_ms) * 1.0e6;
+            }
+        } else {
+            err = hipMemcpy(
+                image_out,
+                state->d_image,
+                img_count * sizeof(T),
+                hipMemcpyDeviceToHost
+            );
+            if (do_timing) {
+                if (use_events) {
+                    float geom_ms = 0.0f;
+                    (void)hipEventElapsedTime(&geom_ms, state->ev_geom_start, state->ev_geom_end);
+                    timing_out->geom_ns = static_cast<double>(geom_ms) * 1.0e6;
+                }
+                timing_out->download_ns = now_ns() - t_dl_start;
+            }
+        }
     }
 
     cleanup_psf();
@@ -1647,10 +1728,13 @@ int riley_hip_smoke_add_f32(
 int riley_hip_scene_create_f64(
     const RileyHipMeshF64 *meshes,
     size_t meshes_num,
-    RileyHipSceneHandle **out_handle
+    RileyHipSceneHandle **out_handle,
+    double *setup_h2d_ns_out
 ) {
     PersistentSceneState<double> *state = nullptr;
-    const int st = create_persistent_scene<double, RileyHipMeshF64>(meshes, meshes_num, &state);
+    const int st = create_persistent_scene<double, RileyHipMeshF64>(
+        meshes, meshes_num, &state, setup_h2d_ns_out
+    );
     if (st == RILEY_HIP_OK) {
         *out_handle = reinterpret_cast<RileyHipSceneHandle *>(state);
     }
@@ -1688,10 +1772,13 @@ void riley_hip_scene_destroy_f64(RileyHipSceneHandle *handle) {
 int riley_hip_scene_create_f32(
     const RileyHipMeshF32 *meshes,
     size_t meshes_num,
-    RileyHipSceneHandle **out_handle
+    RileyHipSceneHandle **out_handle,
+    double *setup_h2d_ns_out
 ) {
     PersistentSceneState<float> *state = nullptr;
-    const int st = create_persistent_scene<float, RileyHipMeshF32>(meshes, meshes_num, &state);
+    const int st = create_persistent_scene<float, RileyHipMeshF32>(
+        meshes, meshes_num, &state, setup_h2d_ns_out
+    );
     if (st == RILEY_HIP_OK) {
         *out_handle = reinterpret_cast<RileyHipSceneHandle *>(state);
     }
@@ -1733,7 +1820,7 @@ int riley_hip_raster_frame_f64(
     double *image_out
 ) {
     RileyHipSceneHandle *handle = nullptr;
-    const int st = riley_hip_scene_create_f64(meshes, meshes_num, &handle);
+    const int st = riley_hip_scene_create_f64(meshes, meshes_num, &handle, nullptr);
     if (st != RILEY_HIP_OK) {
         return st;
     }
@@ -1751,7 +1838,7 @@ int riley_hip_raster_frame_f32(
     float *image_out
 ) {
     RileyHipSceneHandle *handle = nullptr;
-    const int st = riley_hip_scene_create_f32(meshes, meshes_num, &handle);
+    const int st = riley_hip_scene_create_f32(meshes, meshes_num, &handle, nullptr);
     if (st != RILEY_HIP_OK) {
         return st;
     }

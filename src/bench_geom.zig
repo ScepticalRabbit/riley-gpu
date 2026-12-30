@@ -195,6 +195,30 @@ pub fn main(init: std.process.Init) !void {
                     );
                     defer case_samples.deinit(outer_alloc);
 
+                    {
+                        const warmup_cfg = benchargs.applyRasterConfig(
+                            base_raster_config,
+                            bench_args,
+                        );
+                        var warmup_res = try common.runBenchmarkQuietWithImageOut(
+                            u8,
+                            outer_alloc,
+                            io,
+                            mt,
+                            st,
+                            samp_cfg,
+                            null,
+                            data_dir,
+                            render_defaults,
+                            texture_grey,
+                            texture_rgb,
+                            warmup_cfg,
+                            "",
+                            bench_args.image_out_dir,
+                        );
+                        warmup_res.deinit(outer_alloc);
+                    }
+
                     for (0..bench_args.runs) |rr| {
                         const run_out_dir_base = if (bench_args.save_strategy == .disk or
                             bench_args.save_strategy == .both)

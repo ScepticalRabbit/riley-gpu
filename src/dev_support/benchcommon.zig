@@ -23,6 +23,10 @@ pub const CalculatedMetrics = struct {
     raster_tpx_mpx_s: F,
     frame_tpx_mpx_s: F,
     e2e_tpx_mpx_s: F,
+    e2e_excl_init_h2d_ms: F = 0.0,
+    e2e_excl_init_h2d_tpx_mpx_s: F = 0.0,
+    e2e_geom_melems_sec: F = 0.0,
+    e2e_geom_excl_init_h2d_melems_sec: F = 0.0,
     msubpx_sec: F,
     mshades_sec: F,
     msubshades_sec: F,
@@ -101,6 +105,14 @@ pub const BenchStats = struct {
     geom_cull_ops: MedianMAD,
     geom_prep_hulls_shaders: MedianMAD,
     geom_remap_inds: MedianMAD,
+    gpu_setup_h2d: MedianMAD,
+    gpu_frame_h2d: MedianMAD,
+    gpu_binning: MedianMAD,
+    gpu_d2h: MedianMAD,
+    e2e_excl_init_h2d: MedianMAD,
+    e2e_excl_init_h2d_tpx: MedianMAD,
+    e2e_geom_tpx: MedianMAD,
+    e2e_geom_excl_init_h2d_tpx: MedianMAD,
 };
 
 pub const MedianMAD = struct {
@@ -146,6 +158,13 @@ pub fn calcMetrics(
     else
         0;
 
+    const setup_h2d_ms = frame_times.gpu_setup_h2d_ns / 1e6;
+    const e2e_excl_init_h2d_ms = @max(0.0, e2e_ms - setup_h2d_ms);
+    const e2e_excl_init_h2d_tpx_mpx_s = if (e2e_excl_init_h2d_ms > 0.0)
+        total_px / ((e2e_excl_init_h2d_ms / 1e3) * 1e6)
+    else
+        0;
+
     // 2. MsubPx/s
     const msubpx_sec = if (raster_sec > 0) (total_subpx / (raster_sec * 1e6)) else 0;
 
@@ -161,6 +180,16 @@ pub fn calcMetrics(
     const total_elems = @as(F, @floatFromInt(bench_log.total_elems));
     const melems_sec = if (geom_tiling_sec > 0)
         (total_elems / (geom_tiling_sec * 1e6))
+    else
+        0;
+
+    const e2e_geom_melems_sec = if (e2e_ms > 0.0)
+        total_elems / ((e2e_ms / 1e3) * 1e6)
+    else
+        0;
+
+    const e2e_geom_excl_init_h2d_melems_sec = if (e2e_excl_init_h2d_ms > 0.0)
+        total_elems / ((e2e_excl_init_h2d_ms / 1e3) * 1e6)
     else
         0;
 
@@ -180,6 +209,10 @@ pub fn calcMetrics(
         .raster_tpx_mpx_s = raster_tpx_mpx_s,
         .frame_tpx_mpx_s = frame_tpx_mpx_s,
         .e2e_tpx_mpx_s = e2e_tpx_mpx_s,
+        .e2e_excl_init_h2d_ms = e2e_excl_init_h2d_ms,
+        .e2e_excl_init_h2d_tpx_mpx_s = e2e_excl_init_h2d_tpx_mpx_s,
+        .e2e_geom_melems_sec = e2e_geom_melems_sec,
+        .e2e_geom_excl_init_h2d_melems_sec = e2e_geom_excl_init_h2d_melems_sec,
         .msubpx_sec = msubpx_sec,
         .mshades_sec = mshades_sec,
         .msubshades_sec = msubshades_sec,
@@ -1186,7 +1219,10 @@ fn runBenchmarkInternal(
     }
 
     var bench_capture_storage: [1]report.FrameBenchCapture = undefined;
-    const bench_capture: ?[]report.FrameBenchCapture = bench_capture_storage[0..];
+    const bench_capture: ?[]report.FrameBenchCapture = if (report_mode == .bench)
+        bench_capture_storage[0..]
+    else
+        null;
 
     const needs_images_arr = config_run.save_strategy == .memory or
         config_run.save_strategy == .both;
@@ -1242,6 +1278,10 @@ fn runBenchmarkInternal(
             .raster_tpx_mpx_s = 0.0,
             .frame_tpx_mpx_s = 0.0,
             .e2e_tpx_mpx_s = 0.0,
+            .e2e_excl_init_h2d_ms = 0.0,
+            .e2e_excl_init_h2d_tpx_mpx_s = 0.0,
+            .e2e_geom_melems_sec = 0.0,
+            .e2e_geom_excl_init_h2d_melems_sec = 0.0,
             .msubpx_sec = 0.0,
             .mshades_sec = 0.0,
             .msubshades_sec = 0.0,
@@ -1400,6 +1440,14 @@ pub const BenchmarkCSVValues = struct {
     raster_tpx: F,
     frame_tpx: F,
     e2e_tpx: F,
+    gpu_setup_h2d: F,
+    gpu_frame_h2d: F,
+    gpu_binning: F,
+    gpu_d2h: F,
+    e2e_excl_init_h2d: F,
+    e2e_excl_init_h2d_tpx: F,
+    e2e_geom_tpx: F,
+    e2e_geom_excl_init_h2d_tpx: F,
 };
 
 pub fn benchmarkCSVHeader() []const u8 {
@@ -1412,7 +1460,11 @@ pub fn benchmarkCSVHeader() []const u8 {
         "Resolve Time [ms],Raster Time [ms]," ++
         "Save Time [ms],Frame Time [ms]," ++
         "E2E Time [ms],Geom TP [MElem/s],Raster TP [MPx/s]," ++
-        "Frame TP [MPx/s],E2E TP [MPx/s]\n";
+        "Frame TP [MPx/s],E2E TP [MPx/s]," ++
+        "GPU Setup H2D [ms],GPU Frame H2D [ms]," ++
+        "GPU Binning [ms],GPU D2H [ms]," ++
+        "E2E Excl Init H2D [ms],E2E Excl Init H2D TP [MPx/s]," ++
+        "E2E Geom TP [MElem/s],E2E Geom Excl Init H2D TP [MElem/s]\n";
 }
 
 fn calcCoVPercent(stats: MedianMAD) F {
@@ -1471,6 +1523,17 @@ pub fn calcBenchmarkCSVValuesFromStats(
         ),
         .frame_tpx = selectStatValue(stats.frame_tpx, kind),
         .e2e_tpx = selectStatValue(stats.e2e_tpx, kind),
+        .gpu_setup_h2d = selectStatValue(stats.gpu_setup_h2d, kind),
+        .gpu_frame_h2d = selectStatValue(stats.gpu_frame_h2d, kind),
+        .gpu_binning = selectStatValue(stats.gpu_binning, kind),
+        .gpu_d2h = selectStatValue(stats.gpu_d2h, kind),
+        .e2e_excl_init_h2d = selectStatValue(stats.e2e_excl_init_h2d, kind),
+        .e2e_excl_init_h2d_tpx = selectStatValue(stats.e2e_excl_init_h2d_tpx, kind),
+        .e2e_geom_tpx = selectStatValue(stats.e2e_geom_tpx, kind),
+        .e2e_geom_excl_init_h2d_tpx = selectStatValue(
+            stats.e2e_geom_excl_init_h2d_tpx,
+            kind,
+        ),
     };
 }
 
@@ -1504,6 +1567,14 @@ pub fn calcBenchmarkCSVValuesFromResult(
         .raster_tpx = result.metrics.raster_tpx_mpx_s,
         .frame_tpx = result.metrics.frame_tpx_mpx_s,
         .e2e_tpx = result.metrics.e2e_tpx_mpx_s,
+        .gpu_setup_h2d = result.pipeline_times.gpu_setup_h2d_ns * conv_ms,
+        .gpu_frame_h2d = result.pipeline_times.gpu_upload_ns * conv_ms,
+        .gpu_binning = result.pipeline_times.gpu_binning_ns * conv_ms,
+        .gpu_d2h = result.pipeline_times.gpu_download_ns * conv_ms,
+        .e2e_excl_init_h2d = result.metrics.e2e_excl_init_h2d_ms,
+        .e2e_excl_init_h2d_tpx = result.metrics.e2e_excl_init_h2d_tpx_mpx_s,
+        .e2e_geom_tpx = result.metrics.e2e_geom_melems_sec,
+        .e2e_geom_excl_init_h2d_tpx = result.metrics.e2e_geom_excl_init_h2d_melems_sec,
     };
 }
 
@@ -1523,14 +1594,14 @@ pub fn formatBenchmarkCSVRow(
     else
         "nodal";
 
-    return std.fmt.allocPrint(
+    const part_a = try std.fmt.allocPrint(
         allocator,
         "{s},{s},{s},{s}," ++
             "{d:.6},{d:.6},{d:.6},{d:.6}," ++
             "{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}," ++
             "{d:.6},{d:.6},{d:.6},{d:.6}," ++
             "{d:.6},{d:.6},{d:.6},{d:.6}," ++
-            "{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}\n",
+            "{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}",
         .{
             case_name,
             @tagName(mesh_type),
@@ -1558,6 +1629,24 @@ pub fn formatBenchmarkCSVRow(
             values.raster_tpx,
             values.frame_tpx,
             values.e2e_tpx,
+        },
+    );
+    defer allocator.free(part_a);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{s},{d:.6},{d:.6},{d:.6},{d:.6}," ++
+            "{d:.6},{d:.6},{d:.6},{d:.6}\n",
+        .{
+            part_a,
+            values.gpu_setup_h2d,
+            values.gpu_frame_h2d,
+            values.gpu_binning,
+            values.gpu_d2h,
+            values.e2e_excl_init_h2d,
+            values.e2e_excl_init_h2d_tpx,
+            values.e2e_geom_tpx,
+            values.e2e_geom_excl_init_h2d_tpx,
         },
     );
 }

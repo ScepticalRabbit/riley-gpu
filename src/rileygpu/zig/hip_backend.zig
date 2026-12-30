@@ -147,12 +147,14 @@ pub const FrameTimingGpu = struct {
 
 pub const GpuScene = struct {
     handle: *hip_c.RileyHipSceneHandle,
+    setup_h2d_ns: f64 = 0.0,
 
     pub fn init(
         scratch_alloc: std.mem.Allocator,
         meshes: []const MeshGpuDesc,
     ) HipError!GpuScene {
         var handle_opt: ?*hip_c.RileyHipSceneHandle = null;
+        var setup_h2d_ns: f64 = 0.0;
         if (F == f64) {
             const c_meshes = scratch_alloc.alloc(hip_c.RileyHipMeshF64, meshes.len) catch {
                 return error.OutOfMemory;
@@ -170,6 +172,7 @@ pub const GpuScene = struct {
                 c_meshes.ptr,
                 c_meshes.len,
                 &handle_opt,
+                &setup_h2d_ns,
             ));
         } else if (F == f32) {
             const c_meshes = scratch_alloc.alloc(hip_c.RileyHipMeshF32, meshes.len) catch {
@@ -188,11 +191,15 @@ pub const GpuScene = struct {
                 c_meshes.ptr,
                 c_meshes.len,
                 &handle_opt,
+                &setup_h2d_ns,
             ));
         } else {
             @compileError("Unsupported Riley GPU floating-point type.");
         }
-        return .{ .handle = handle_opt orelse return error.HipRuntimeError };
+        return .{
+            .handle = handle_opt orelse return error.HipRuntimeError,
+            .setup_h2d_ns = setup_h2d_ns,
+        };
     }
 
     pub fn deinit(self: *GpuScene) void {
