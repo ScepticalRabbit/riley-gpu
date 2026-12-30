@@ -180,12 +180,19 @@ fn checkCase(
         fields.array.set(&.{ 0, ii, 3 }, -coords[3 * ii + 2]);
     }
 
+    var stages: [1]luca.ShaderPipeStageInput = undefined;
     const mesh = luca.MeshInput{
         .mesh_type = element,
         .coords = luca.Coords.init(coords, node_count),
         .connect = luca.Connect.init(&connect, 1, node_count),
         .disp = null,
-        .shaders = .{ .multifield_nodal = .{ .field = fields } },
+        .shaders = .{
+            .multifield_pipe = luca.shaderops.identityMulti(
+                4,
+                .{ .nodal = .{ .field = fields } },
+                &stages,
+            ),
+        },
     };
 
     const cameras = try alloc.alloc(luca.CameraInput, rows.len / probe_cols);

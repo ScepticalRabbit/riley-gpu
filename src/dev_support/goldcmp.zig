@@ -7,7 +7,7 @@
 const std = @import("std");
 const rileygpu = @import("rileygpu");
 const luca = rileygpu.luca;
-const lagomath = rileygpu.lagomath;
+const lm = rileygpu.lm;
 const F = rileygpu.maths.F;
 
 // --------------------------------------------------------------------------------------
@@ -57,7 +57,7 @@ pub fn isApproxEqual(val_a: F, val_b: F, rel_tol: F, abs_tol: F) bool {
 pub fn compareFrameToGoldFimg(
     outer_alloc: std.mem.Allocator,
     user_io: std.Io,
-    result_arr: *const lagomath.NDArray(F),
+    result_arr: *const lm.NDArray(F),
     cam_idx: usize,
     frame_idx: usize,
     channel_start: usize,

@@ -125,7 +125,14 @@ fn runOracleCsvSuite(allocator: std.mem.Allocator, io: std.Io) !void {
         const case_row = cases.slice[case_id * case_cols_num ..][0..case_cols_num];
         const model = try buildModel(case_row);
 
-        const res = cm.fordDistortModelWithJacScal(model, jac_row[2], jac_row[3]);
+        const res: cm.DistortFordJacResult = switch (model) {
+            .none => .{ .coords = .{ .x = jac_row[2], .y = jac_row[3] }, .jac = luca.Mat22F.initIdentity() },
+            .brown_con => |bc| cm.BrownCon.fordWithJac(bc, jac_row[2], jac_row[3]),
+            .brown_con_ext => |bce| bce.fordWithJac(jac_row[2], jac_row[3]),
+            .poly => |pm| pm.fordWithJac(jac_row[2], jac_row[3]),
+            .brown_con_poly => |bcp| bcp.fordWithJac(jac_row[2], jac_row[3]),
+            .brown_con_ext_poly => |bcep| bcep.fordWithJac(jac_row[2], jac_row[3]),
+        };
         try std.testing.expectApproxEqAbs(jac_row[4], res.jac.get(0, 0), 2.0e-8);
         try std.testing.expectApproxEqAbs(jac_row[5], res.jac.get(0, 1), 2.0e-8);
         try std.testing.expectApproxEqAbs(jac_row[6], res.jac.get(1, 0), 2.0e-8);
@@ -160,12 +167,19 @@ fn runGpuDistortedRenderReprojection(allocator: std.mem.Allocator, io: std.Io) !
         field.array.set(&.{ 0, nn, 2 }, 1.0);
     }
 
+    var stages: [1]luca.ShaderPipeStageInput = undefined;
     const mesh = luca.MeshInput{
         .mesh_type = .quad8,
         .coords = coords,
         .connect = connect,
         .disp = null,
-        .shaders = .{ .multifield_nodal = .{ .field = field } },
+        .shaders = .{
+            .multifield_pipe = luca.shaderops.identityMulti(
+                3,
+                .{ .nodal = .{ .field = field } },
+                &stages,
+            ),
+        },
     };
 
     const distort_cases = [_]luca.DistortParams{

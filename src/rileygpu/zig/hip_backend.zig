@@ -5,9 +5,9 @@
 // Licensed under the MIT License (see LICENSE file for details)
 // --------------------------------------------------------------------------------------
 const std = @import("std");
+const luca = @import("luca");
 const hip_c = @import("riley_hip_c");
 const buildconfig = @import("buildconfig.zig");
-const luca = @import("luca/luca.zig");
 const F = buildconfig.F;
 
 // --------------------------------------------------------------------------------------
@@ -86,7 +86,7 @@ pub fn smokeAdd(
 
 pub fn rasterFrame(
     outer_alloc: std.mem.Allocator,
-    camera: *const luca.CameraPrepared,
+    camera: *const luca.cameraprojops.CameraPrepared,
     tile_size: u32,
     solver_mode: u32,
     meshes: []const MeshGpuDesc,
@@ -145,13 +145,15 @@ pub fn rasterFrame(
 fn toCCamera(
     comptime T: type,
     comptime CCamT: type,
-    camera: *const luca.CameraPrepared,
+    camera: *const luca.cameraprojops.CameraPrepared,
     tile_size: u32,
     solver_mode: u32,
 ) CCamT {
     var mat_arr: [16]T = undefined;
-    for (0..16) |ii| {
-        mat_arr[ii] = @floatCast(camera.world_to_cam_mat.mat[ii]);
+    for (0..4) |rr| {
+        for (0..4) |cc| {
+            mat_arr[rr * 4 + cc] = @floatCast(camera.world_to_cam_mat.get(rr, cc));
+        }
     }
     const focal_px = camera.calcFocalPx();
 
@@ -230,9 +232,11 @@ fn fillBrownExt(
     out.distort_s[3] = @floatCast(bce.params.s4);
     if (bce.tilt) |tilt_proj| {
         out.distort_has_tilt = 1;
-        for (0..9) |ii| {
-            out.distort_tilt_ford[ii] = @floatCast(tilt_proj.ford_matrix.mat[ii]);
-            out.distort_tilt_inv[ii] = @floatCast(tilt_proj.inv_matrix.mat[ii]);
+        for (0..3) |rr| {
+            for (0..3) |cc| {
+                out.distort_tilt_ford[rr * 3 + cc] = @floatCast(tilt_proj.ford_matrix.get(rr, cc));
+                out.distort_tilt_inv[rr * 3 + cc] = @floatCast(tilt_proj.inv_matrix.get(rr, cc));
+            }
         }
     }
 }

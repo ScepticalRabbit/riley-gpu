@@ -5,13 +5,8 @@
 // Licensed under the MIT License (see LICENSE file for details)
 // --------------------------------------------------------------------------------------
 const std = @import("std");
-const root = @import("root");
 const buildoptions = @import("buildoptions.zig");
-
-const build_options = if (@hasDecl(root, "build_options"))
-    root.build_options.values
-else
-    buildoptions.Options{};
+const build_options = @import("build_options").values;
 
 // --------------------------------------------------------------------------------------
 // Public Constants & Public Types

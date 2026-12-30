@@ -3,7 +3,12 @@
     .version = "0.1.0",
     .fingerprint = 0xc6b340bf2844165d,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .luca = .{
+            .url = "git+https://github.com/Computer-Aided-Validation-Laboratory/luca-render.git?ref=v2026.12.3#5c2ce71b424e5e3a0be7a7f78c3984054bdd5993",
+            .hash = "luca_render-2026.12.3-qONOrXmOGABHk9qnZ2_hTh695L45_aFn5heoJWwgepJ0",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

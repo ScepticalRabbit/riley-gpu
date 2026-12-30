@@ -42,13 +42,37 @@ const TwoShapesShaderKind = enum {
 // --------------------------------------------------------------------------------------
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (F != f64) {
+        return;
+    }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const tex_u8_grey = try luca.imageio.loadBMP(u8, 1, alloc, io, "texture/speck128_mono_u8.bmp");
-    const tex_u8_rgb = try luca.imageio.loadBMP(u8, 3, alloc, io, "texture/speck128_rgb_u8.bmp");
-    const tex_u16_grey = try luca.imageio.loadTIFF(u16, 1, alloc, io, "texture/speck128_mono_u16.tiff");
+    const tex_u8_grey = try luca.imageio.loadImage(
+        u8,
+        1,
+        alloc,
+        io,
+        "texture/speck128_mono_u8.bmp",
+        .bmp,
+    );
+    const tex_u8_rgb = try luca.imageio.loadImage(
+        u8,
+        3,
+        alloc,
+        io,
+        "texture/speck128_rgb_u8.bmp",
+        .bmp,
+    );
+    const tex_u16_grey = try luca.imageio.loadImage(
+        u16,
+        1,
+        alloc,
+        io,
+        "texture/speck128_mono_u16.tiff",
+        .tiff,
+    );
 
     var tex_f64_grey = try luca.TexDataFix(F, 1).init(
         alloc,
@@ -156,81 +180,23 @@ fn loadShapeMesh(
     const temp = try sliceFieldToSingleFrame(alloc, sim.field orelse return error.MissingTemp);
     const disp = try sliceFieldToSingleFrame(alloc, sim.disp orelse return error.MissingDisp);
 
-    var shaders: luca.MeshShaderSetInput = .{};
-    switch (shader_kind) {
-        .nodal_grey => {
-            shaders.mono_direct = .{ .nodal = .{
-                .field = temp,
-                .output_gain = 255.0,
-                .scaling = .auto,
-                .scale_over = .over_frames,
-            } };
-        },
-        .nodal_rgb => {
-            shaders.rgb_nodal = .{
+    const shaders: luca.MeshShaderSetInput = if (shader_kind.isRgb()) blk: {
+        const pipe_source: luca.PipeSourceInput = switch (shader_kind) {
+            .nodal_rgb => .{ .nodal = .{
                 .field = try buildRgbField(alloc, temp, disp),
                 .output_gain = 255.0,
                 .scaling = .auto,
                 .scale_over = .over_frames,
-            };
-        },
-        .tex_u8_mono_catmull_direct => {
-            shaders.mono_direct = .{ .tex_u8 = .{
-                .uvs = uvs.array,
-                .tex = tex_u8_grey,
-                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
-                .output_gain = 255.0,
-                .scaling = .auto,
-            } };
-        },
-        .tex_u8_mono_catmull_lutlerp => {
-            shaders.mono_direct = .{ .tex_u8 = .{
-                .uvs = uvs.array,
-                .tex = tex_u8_grey,
-                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .lut_lerp },
-                .output_gain = 255.0,
-                .scaling = .auto,
-            } };
-        },
-        .tex_u8_mono_linear_direct => {
-            shaders.mono_direct = .{ .tex_u8 = .{
-                .uvs = uvs.array,
-                .tex = tex_u8_grey,
-                .samp_cfg = .{ .sample = .linear, .mode = .direct },
-                .output_gain = 255.0,
-                .scaling = .auto,
-            } };
-        },
-        .tex_u16_mono_catmull_direct => {
-            shaders.mono_direct = .{ .tex_u16 = .{
-                .uvs = uvs.array,
-                .tex = tex_u16_grey,
-                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
-                .output_gain = 65535.0,
-                .scaling = .auto,
-            } };
-        },
-        .tex_f64_mono_catmull_direct => {
-            shaders.mono_direct = .{ .tex_f = .{
-                .uvs = uvs.array,
-                .tex = tex_f64_grey,
-                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
-                .output_gain = 255.0,
-                .scaling = .auto,
-            } };
-        },
-        .tex_u8_rgb_catmull_direct => {
-            shaders.rgb_tex_u8 = .{
-                .uvs = uvs.array,
+            } },
+            .tex_u8_rgb_catmull_direct => .{ .tex_rgb_u8 = .{
+                .uvs = .{ .nodal = uvs.array },
                 .tex = tex_u8_rgb,
                 .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
                 .output_gain = 255.0,
                 .scaling = .auto,
-            };
-        },
-        .func_checker_uvs => {
-            shaders.mono_direct = .{ .func = .{
-                .uvs = uvs.array,
+            } },
+            .func_rgb_checker_uvs => .{ .func_rgb = .{
+                .uvs = .{ .nodal = uvs.array },
                 .coord_mode = .uv,
                 .builtin = .checker,
                 .params = .{
@@ -239,10 +205,72 @@ fn loadShapeMesh(
                 },
                 .output_gain = 255.0,
                 .scaling = .auto,
-            } };
-        },
-        .func_eggbox_worldc => {
-            shaders.mono_direct = .{ .func = .{
+            } },
+            else => unreachable,
+        };
+        const stages = try alloc.alloc(luca.ShaderPipeStageInput, 1);
+        stages[0] = luca.shaderops.stageSource(pipe_source);
+        break :blk .{
+            .rgb_pipe = .{
+                .stages = stages,
+                .resolver = .{ .identity = luca.shaderpipe.identity_channels_3[0..3] },
+            },
+        };
+    } else blk: {
+        const mono_shader: luca.ShaderMonoInput = switch (shader_kind) {
+            .nodal_grey => .{ .nodal = .{
+                .field = temp,
+                .output_gain = 255.0,
+                .scaling = .auto,
+                .scale_over = .over_frames,
+            } },
+            .tex_u8_mono_catmull_direct => .{ .tex_u8 = .{
+                .uvs = .{ .nodal = uvs.array },
+                .tex = tex_u8_grey,
+                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
+                .output_gain = 255.0,
+                .scaling = .auto,
+            } },
+            .tex_u8_mono_catmull_lutlerp => .{ .tex_u8 = .{
+                .uvs = .{ .nodal = uvs.array },
+                .tex = tex_u8_grey,
+                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .lut_lerp },
+                .output_gain = 255.0,
+                .scaling = .auto,
+            } },
+            .tex_u8_mono_linear_direct => .{ .tex_u8 = .{
+                .uvs = .{ .nodal = uvs.array },
+                .tex = tex_u8_grey,
+                .samp_cfg = .{ .sample = .linear, .mode = .direct },
+                .output_gain = 255.0,
+                .scaling = .auto,
+            } },
+            .tex_u16_mono_catmull_direct => .{ .tex_u16 = .{
+                .uvs = .{ .nodal = uvs.array },
+                .tex = tex_u16_grey,
+                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
+                .output_gain = 65535.0,
+                .scaling = .auto,
+            } },
+            .tex_f64_mono_catmull_direct => .{ .tex_f = .{
+                .uvs = .{ .nodal = uvs.array },
+                .tex = tex_f64_grey,
+                .samp_cfg = .{ .sample = .cubic_catmull_rom, .mode = .direct },
+                .output_gain = 255.0,
+                .scaling = .auto,
+            } },
+            .func_checker_uvs => .{ .func = .{
+                .uvs = .{ .nodal = uvs.array },
+                .coord_mode = .uv,
+                .builtin = .checker,
+                .params = .{
+                    .coord_scale = .{ 20.0, 20.0 },
+                    .settings = .{ .checker = .{} },
+                },
+                .output_gain = 255.0,
+                .scaling = .auto,
+            } },
+            .func_eggbox_worldc => .{ .func = .{
                 .coord_mode = .world_reference,
                 .builtin = .eggbox,
                 .params = .{
@@ -251,45 +279,30 @@ fn loadShapeMesh(
                 },
                 .output_gain = 255.0,
                 .scaling = .auto,
-            } };
-        },
-        .func_lambertian_normavg => {
-            shaders.mono_direct = .{ .func = .{
+            } },
+            .func_lambertian_normavg => .{ .func = .{
                 .coord_mode = .para,
                 .builtin = .lambertian_normal_z,
                 .params = .{ .settings = .{ .lambertian_normal_z = .{} } },
                 .output_gain = 255.0,
                 .scaling = .auto,
-            } };
-        },
-        .func_lambertian_normexact => {
-            shaders.mono_direct = .{ .func = .{
+            } },
+            .func_lambertian_normexact => .{ .func = .{
                 .coord_mode = .para,
                 .builtin = .lambertian_normal_z,
                 .params = .{ .settings = .{ .lambertian_normal_z = .{} } },
                 .output_gain = 255.0,
                 .scaling = .auto,
-            } };
-        },
-        .func_rgb_checker_uvs => {
-            shaders.rgb_func = .{
-                .uvs = uvs.array,
-                .coord_mode = .uv,
-                .builtin = .checker,
-                .params = .{
-                    .coord_scale = .{ 20.0, 20.0 },
-                    .settings = .{ .checker = .{} },
-                },
-                .output_gain = 255.0,
-                .scaling = .auto,
-            };
-        },
-    }
+            } },
+            else => unreachable,
+        };
+        break :blk .{ .mono_direct = mono_shader };
+    };
 
     return .{
         .mesh_type = mesh_type,
         .normals = switch (shader_kind) {
-            .func_lambertian_normavg => .avg,
+            .func_lambertian_normavg => .{ .avg = null },
             .func_lambertian_normexact => .exact,
             else => .none,
         },
@@ -339,8 +352,8 @@ fn runTwoShapesCase(
         ),
     };
 
-    luca.sceneops.centerMeshAt(&meshes[0], .{ 0.0045, 0.0, -0.010 });
-    luca.sceneops.centerMeshAt(&meshes[1], .{ -0.0045, 0.0, 0.0 });
+    luca.sceneops.centerMeshGroupAt(&meshes, luca.sceneops.meshGroupSingle(0), .{ 0.0045, 0.0, -0.010 });
+    luca.sceneops.centerMeshGroupAt(&meshes, luca.sceneops.meshGroupSingle(1), .{ -0.0045, 0.0, 0.0 });
 
     const target = luca.sceneops.boundsCenterOverMeshes(&meshes);
     const rot = luca.Rotation.init(

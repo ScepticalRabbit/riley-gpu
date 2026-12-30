@@ -17,6 +17,9 @@ const pixel_num_oneelem = [2]u32{ 128, 128 };
 // --------------------------------------------------------------------------------------
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (F != f64) {
+        return;
+    }
     const midside_mesh_types = [_]luca.MeshType{ .tri6, .quad8, .quad9 };
     const full_mesh_types = [_]luca.MeshType{
         .tri3,

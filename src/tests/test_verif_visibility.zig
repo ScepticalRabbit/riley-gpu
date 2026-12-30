@@ -92,7 +92,7 @@ fn renderScene(
     io: std.Io,
     cameras: []const luca.CameraInput,
     meshes: []const luca.MeshInput,
-) !rileygpu.lagomath.NDArray(F) {
+) !rileygpu.maths.NDArray(F) {
     const result = try rileygpu.rasterGPU(
         alloc,
         io,

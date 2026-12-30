@@ -5,10 +5,10 @@
 // Licensed under the MIT License (see LICENSE file for details)
 // --------------------------------------------------------------------------------------
 const std = @import("std");
-const rileygpu = @import("rileygpu");
-const maths = rileygpu.maths;
-const datio = rileygpu.dataio;
-const ops = rileygpu.ops;
+const rgpu = @import("rileygpu");
+const maths = rgpu.maths;
+const datio = rgpu.dataio;
+const ops = rgpu.ops;
 
 pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Build a smooth nodal field across Riley's nodes.
     const riley_nodes = riley_data.coords.getNodesNum();
-    var riley_nodal = try rileygpu.Field.initAlloc(alloc, 1, riley_nodes, 1);
+    var riley_nodal = try rgpu.Field.initAlloc(alloc, 1, riley_nodes, 1);
     for (0..riley_nodes) |nn| {
         const x_norm = (riley_data.coords.x(nn) - riley_bounds.min[0]) / extent;
         const y_norm = (riley_data.coords.y(nn) - riley_bounds.min[1]) / extent;
@@ -56,13 +56,13 @@ pub fn main(init: std.process.Init) !void {
 
     // Build a per-element field across Feebs's quad8 elements.
     const feebs_elems = feebs_data.connect.getElemsNum();
-    var feebs_elem_field = try rileygpu.Field.initAlloc(alloc, 1, feebs_elems, 1);
+    var feebs_elem_field = try rgpu.Field.initAlloc(alloc, 1, feebs_elems, 1);
     for (0..feebs_elems) |ee| {
         const val = 0.25 + 0.65 * (@as(maths.F, @floatFromInt(ee % 11)) / 10.0);
         feebs_elem_field.array.set(&.{ 0, ee, 0 }, val);
     }
 
-    const mesh_riley = rileygpu.MeshInput{
+    const mesh_riley = rgpu.MeshInput{
         .mesh_type = .tri6,
         .coords = riley_data.coords,
         .connect = riley_data.connect,
@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
         } } },
     };
 
-    const mesh_feebs = rileygpu.MeshInput{
+    const mesh_feebs = rgpu.MeshInput{
         .mesh_type = .quad8,
         .coords = feebs_data.coords,
         .connect = feebs_data.connect,
@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
         1.25,
     );
 
-    const camera_input = rileygpu.CameraInput{
+    const camera_input = rgpu.CameraInput{
         .pixels_num = pixels_num,
         .pixels_size = pixels_size,
         .pos_world = position,
@@ -119,11 +119,11 @@ pub fn main(init: std.process.Init) !void {
     // -------------------------------------------------------------------------
     // 3. Render on the HIP GPU
     // -------------------------------------------------------------------------
-    const config = rileygpu.RasterConfig{
+    const config = rgpu.RasterConfig{
         .save_strategy = .disk,
     };
 
-    _ = try rileygpu.rasterGPU(
+    _ = try rgpu.rasterGPU(
         alloc,
         init.io,
         &.{camera_input},

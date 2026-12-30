@@ -90,7 +90,7 @@ test "basic rasterIntoGPU with nodal and element shaders" {
         .save_strategy = .memory,
     };
     const dims = try rileygpu.calcAllFramesImageDims(&.{cam}, &.{mesh}, cfg);
-    var images_arr = try rileygpu.lagomath.NDArray(F).initFlat(alloc, dims[0..]);
+    var images_arr = try rileygpu.maths.NDArray(F).initFlat(alloc, dims[0..]);
 
     try rileygpu.rasterIntoGPU(
         alloc,

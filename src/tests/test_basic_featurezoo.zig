@@ -42,6 +42,9 @@ const mesh_centers = [zoo_cases.len][3]F{
 // --------------------------------------------------------------------------------------
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (F != f64) {
+        return;
+    }
     try runZooColor(1, allocator, io);
     try runZooColor(3, allocator, io);
 }
@@ -125,7 +128,7 @@ fn runZooColor(
         "texture/speck128_mono_u8.bmp"
     else
         "texture/speck128_rgb_u8.bmp";
-    const texture = try luca.imageio.loadBMP(u8, C, alloc, io, tex_path);
+    const texture = try luca.imageio.loadImage(u8, C, alloc, io, tex_path, .bmp);
 
     var meshes: [zoo_cases.len]luca.MeshInput = undefined;
     for (zoo_cases, 0..) |case, idx| {
@@ -158,121 +161,111 @@ fn runZooColor(
         const temp = try sliceFieldToTwoFrames(alloc, sim.field orelse return error.MissingTemp);
         const disp = try sliceFieldToTwoFrames(alloc, sim.disp orelse return error.MissingDisp);
 
-        var shaders: luca.MeshShaderSetInput = .{};
-        if (C == 3) {
-            switch (idx) {
-                0, 2 => {
-                    shaders.rgb_tex_u8 = .{
-                        .uvs = uvs.array,
-                        .tex = texture,
-                        .samp_cfg = .{
-                            .sample = if (idx == 0) .cubic_catmull_rom else .linear,
-                            .mode = if (idx == 0) .lut_lerp else .direct,
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    };
-                },
-                1 => {
-                    shaders.rgb_nodal = .{
-                        .field = try buildRgbFieldTwoFrames(alloc, temp, disp),
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                        .scale_over = .over_frames,
-                    };
-                },
-                5 => {
+        const shaders: luca.MeshShaderSetInput = if (C == 3) blk: {
+            const pipe_source: luca.PipeSourceInput = switch (idx) {
+                0, 2 => .{ .tex_rgb_u8 = .{
+                    .uvs = .{ .nodal = uvs.array },
+                    .tex = texture,
+                    .samp_cfg = .{
+                        .sample = if (idx == 0) .cubic_catmull_rom else .linear,
+                        .mode = if (idx == 0) .lut_lerp else .direct,
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
+                1 => .{ .nodal = .{
+                    .field = try buildRgbFieldTwoFrames(alloc, temp, disp),
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                    .scale_over = .over_frames,
+                } },
+                5 => blk_elem: {
                     const rgb_nodal = try buildRgbFieldTwoFrames(alloc, temp, disp);
-                    shaders.rgb_elem = .{
+                    break :blk_elem .{ .elem = .{
                         .field = try buildElemFieldFromNodal(alloc, &sim.connect, &rgb_nodal),
                         .output_gain = 255.0,
                         .scaling = .auto,
                         .scale_over = .within_frames,
-                    };
+                    } };
                 },
-                3 => {
-                    shaders.rgb_func = .{
-                        .coord_mode = .world_reference,
-                        .builtin = .checker,
-                        .params = .{
-                            .coord_scale = .{ 1000.0, 1000.0 },
-                            .settings = .{ .checker = .{} },
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    };
-                },
-                4 => {
-                    shaders.rgb_func = .{
-                        .coord_mode = .world_deformed,
-                        .builtin = .eggbox,
-                        .params = .{
-                            .coord_scale = .{ 1.0, 1.0 },
-                            .settings = .{ .eggbox = .{ .pitch = .{ 0.005, 0.005 } } },
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    };
-                },
+                3 => .{ .func_rgb = .{
+                    .coord_mode = .world_reference,
+                    .builtin = .checker,
+                    .params = .{
+                        .coord_scale = .{ 1000.0, 1000.0 },
+                        .settings = .{ .checker = .{} },
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
+                4 => .{ .func_rgb = .{
+                    .coord_mode = .world_deformed,
+                    .builtin = .eggbox,
+                    .params = .{
+                        .coord_scale = .{ 1.0, 1.0 },
+                        .settings = .{ .eggbox = .{ .pitch = .{ 0.005, 0.005 } } },
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
                 else => unreachable,
-            }
-        } else {
-            switch (idx) {
-                0, 2 => {
-                    shaders.mono_direct = .{ .tex_u8 = .{
-                        .uvs = uvs.array,
-                        .tex = texture,
-                        .samp_cfg = .{
-                            .sample = if (idx == 0) .cubic_catmull_rom else .linear,
-                            .mode = if (idx == 0) .lut_lerp else .direct,
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    } };
+            };
+            const stages = try alloc.alloc(luca.ShaderPipeStageInput, 1);
+            stages[0] = luca.shaderops.stageSource(pipe_source);
+            break :blk .{
+                .rgb_pipe = .{
+                    .stages = stages,
+                    .resolver = .{ .identity = luca.shaderpipe.identity_channels_3[0..3] },
                 },
-                1 => {
-                    shaders.mono_direct = .{ .nodal = .{
-                        .field = temp,
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                        .scale_over = .over_frames,
-                    } };
-                },
-                5 => {
-                    shaders.mono_direct = .{ .elem = .{
-                        .field = try buildElemFieldFromNodal(alloc, &sim.connect, &temp),
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                        .scale_over = .within_frames,
-                    } };
-                },
-                3 => {
-                    shaders.mono_direct = .{ .func = .{
-                        .coord_mode = .world_reference,
-                        .builtin = .checker,
-                        .params = .{
-                            .coord_scale = .{ 1000.0, 1000.0 },
-                            .settings = .{ .checker = .{} },
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    } };
-                },
-                4 => {
-                    shaders.mono_direct = .{ .func = .{
-                        .coord_mode = .world_deformed,
-                        .builtin = .eggbox,
-                        .params = .{
-                            .coord_scale = .{ 1.0, 1.0 },
-                            .settings = .{ .eggbox = .{ .pitch = .{ 0.005, 0.005 } } },
-                        },
-                        .output_gain = 255.0,
-                        .scaling = .auto,
-                    } };
-                },
+            };
+        } else blk: {
+            const mono_shader: luca.ShaderMonoInput = switch (idx) {
+                0, 2 => .{ .tex_u8 = .{
+                    .uvs = .{ .nodal = uvs.array },
+                    .tex = texture,
+                    .samp_cfg = .{
+                        .sample = if (idx == 0) .cubic_catmull_rom else .linear,
+                        .mode = if (idx == 0) .lut_lerp else .direct,
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
+                1 => .{ .nodal = .{
+                    .field = temp,
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                    .scale_over = .over_frames,
+                } },
+                5 => .{ .elem = .{
+                    .field = try buildElemFieldFromNodal(alloc, &sim.connect, &temp),
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                    .scale_over = .within_frames,
+                } },
+                3 => .{ .func = .{
+                    .coord_mode = .world_reference,
+                    .builtin = .checker,
+                    .params = .{
+                        .coord_scale = .{ 1000.0, 1000.0 },
+                        .settings = .{ .checker = .{} },
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
+                4 => .{ .func = .{
+                    .coord_mode = .world_deformed,
+                    .builtin = .eggbox,
+                    .params = .{
+                        .coord_scale = .{ 1.0, 1.0 },
+                        .settings = .{ .eggbox = .{ .pitch = .{ 0.005, 0.005 } } },
+                    },
+                    .output_gain = 255.0,
+                    .scaling = .auto,
+                } },
                 else => unreachable,
-            }
-        }
+            };
+            break :blk .{ .mono_direct = mono_shader };
+        };
 
         meshes[idx] = .{
             .mesh_type = case.mesh_type,
@@ -291,8 +284,8 @@ fn runZooColor(
         meshes[5].coords.mat.set(nn, 0, -yy);
         meshes[5].coords.mat.set(nn, 1, xx);
     }
-    for (&meshes, mesh_centers) |*mesh_ptr, center| {
-        luca.sceneops.centerMeshAt(mesh_ptr, center);
+    for (mesh_centers, 0..) |center, ii| {
+        luca.sceneops.centerMeshGroupAt(&meshes, luca.sceneops.meshGroupSingle(ii), center);
     }
 
     const deg = std.math.degreesToRadians;

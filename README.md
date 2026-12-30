@@ -43,20 +43,19 @@ All suites default to `f64` precision (matching native Riley) and can also be ru
 
 ## Zig API
 
-The public API and render entry points live in [src/rileygpu/zig/rileygpu.zig](./src/rileygpu/zig/rileygpu.zig):
+The public API and render entry points live in [src/rileygpu/zig/rileygpu.zig](./src/rileygpu/zig/rileygpu.zig) (imported as `const rgpu = @import("rileygpu");` in demos):
 
-- `rileygpu.rasterGPU(...)` — renders cameras and meshes on the HIP GPU and returns an `NDArray(F)` image batch shaped `[camera][frame][channel][row][column]` when `save_strategy` is `.memory` or `.both`.
-- `rileygpu.rasterIntoGPU(...)` — renders directly into a caller-owned `NDArray(F)`.
-- `rileygpu.calcAllFramesImageDims(...)` — computes the output batch dimensions.
-- `rileygpu.dataio`, `rileygpu.maths`, `rileygpu.ops` — isolated I/O, numerical, and framing/scene helpers matching Riley's facade.
+- `rgpu.rasterGPU(...)` — renders cameras and meshes on the HIP GPU and returns an `NDArray(F)` image batch shaped `[camera][frame][channel][row][column]` when `save_strategy` is `.memory` or `.both`.
+- `rgpu.rasterIntoGPU(...)` — renders directly into a caller-owned `NDArray(F)`.
+- `rgpu.calcAllFramesImageDims(...)` — computes the output batch dimensions.
+- `rgpu.dataio`, `rgpu.maths`, `rgpu.ops` — I/O, numerical, and framing/scene helpers re-exported from pinned `luca` / `lagomath`, matching Riley's facade.
 
 ## Project Layout
 
-- `src/rileygpu/zig/rileygpu.zig`: Public Zig API facade and `rasterGPU` / `rasterIntoGPU` entry points
+- `src/rileygpu/zig/rileygpu.zig`: Public Zig API facade and `rasterGPU` / `rasterIntoGPU` entry points (using pinned `luca` and `lagomath` types directly)
+- `src/rileygpu/zig/validateinput.zig`: Scene and array validation delegating to `luca.validatearrays` and `luca.imageops`
 - `src/rileygpu/zig/hip_backend.zig`: Zig-to-C-ABI marshalling layer (`b.addTranslateC` on `riley_hip.h`)
-- `src/rileygpu/zig/lagomath/`: Self-contained isolated Lagomath subset (ready to split later)
-- `src/rileygpu/zig/luca/`: Self-contained isolated Luca subset (ready to split later)
-- `src/rileygpu/hip/`: HIP C++17 GPU pipeline (`riley_hip.h`, `riley_hip.hip`, `lagomath_hip.hpp`, `luca_hip.hpp`, `rasterfrontend_hip.hpp`, `elemtilebinning_hip.hpp`, `geometrykernels_hip.hpp`, `shaderkernels_hip.hpp`, `rasterengine_hip.hpp`)
+- `src/rileygpu/hip/`: HIP C++17 GPU pipeline (`riley_hip.h`, `riley_hip.hip`, `lagomath_hip.hpp`, `luca_hip.hpp`, `cameramodels_hip.hpp`, `elemfacing_hip.hpp`, `rasterfrontend_hip.hpp`, `elemtilebinning_hip.hpp`, `geometrykernels_hip.hpp`, `textureops_hip.hpp`, `shaderkernels_hip.hpp`, `rasterengine_hip.hpp`)
 - `src/tests/`: Verification and basic regression test modules
 - `src/demo*.zig`: Runnable HIP GPU demos
 - `data/`, `gold/`: Verification and basic regression fixtures from Riley

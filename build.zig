@@ -62,6 +62,15 @@ pub fn build(b: *std.Build) void {
     });
     const build_options_mod = opts.createModule();
 
+    const luca_dep = b.dependency("luca", .{
+        .target = target,
+        .optimize = optimize,
+        .precision = precision_opt,
+        .@"tol-tuning" = tol_tuning_opt,
+    });
+    const luca_mod = luca_dep.module("luca");
+    build_options_mod.addImport("luca", luca_mod);
+
     // Compile HIP GPU object with hipcc (matching felix-dic integration).
     const rocm_lib = b.fmt("{s}/lib", .{rocm_path});
     const rocm_inc = b.fmt("{s}/include", .{rocm_path});
@@ -100,6 +109,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     rileygpu_mod.addImport("build_options", build_options_mod);
+    rileygpu_mod.addImport("luca", luca_mod);
     rileygpu_mod.addImport("riley_hip_c", hip_c_mod);
     rileygpu_mod.addObjectFile(hip_object);
     rileygpu_mod.addLibraryPath(.{ .cwd_relative = rocm_lib });
@@ -128,6 +138,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "luca", .module = luca_mod },
                 .{ .name = "rileygpu", .module = rileygpu_mod },
             },
         });
@@ -165,6 +176,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "luca", .module = luca_mod },
                 .{ .name = "rileygpu", .module = rileygpu_mod },
             },
         });
