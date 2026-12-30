@@ -407,6 +407,10 @@ fn toCCamera(
     out.pixels_num_y = camera.pixels_num[1];
     out.sub_sample = camera.sub_sample;
     out.tile_size = tile_size;
+    out.gpu_cu_count = if (config.advanced.raster.gpu_cu_count) |cu|
+        @intCast(cu)
+    else
+        0;
     out.solver_mode = solver_mode;
     out.hull_mode = switch (config.advanced.solver.oneroot.hull.mode) {
         .off => hip_c.RILEY_HIP_HULL_OFF,

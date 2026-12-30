@@ -253,6 +253,23 @@ pub const EdgeFunMode = rasterconfig.EdgeFunMode;
 pub const NewtonSeedMode = rasterconfig.NewtonSeedMode;
 pub const GeometrySchedulingMode = rasterconfig.GeometrySchedulingMode;
 pub const SolverMode = rasterconfig.SolverMode;
+
+pub fn getThreadedIo(
+    outer_alloc: std.mem.Allocator,
+    minimal: std.process.Init.Minimal,
+    num_threads: u16,
+) std.Io.Threaded {
+    // User-facing thread counts include the caller; Zig's limits do not.
+    const limit: std.Io.Limit =
+        if (num_threads <= 1) .nothing else .limited(num_threads - 1);
+
+    return std.Io.Threaded.init(outer_alloc, .{
+        .argv0 = .init(minimal.args),
+        .environ = minimal.environ,
+        .async_limit = limit,
+        .concurrent_limit = limit,
+    });
+}
 pub const BufferMode = rasterconfig.BufferMode;
 pub const SaveStrategy = rasterconfig.SaveStrategy;
 pub const RenderMode = rasterconfig.RenderMode;

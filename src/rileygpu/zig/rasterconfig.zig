@@ -65,6 +65,7 @@ pub const RasterTuning = struct {
     global_subpx_stripe_size_min: u16 = 256,
     global_subpx_stripe_size_max: u16 = 4096,
     raster_halo_px_override: ?u16 = null,
+    gpu_cu_count: ?u16 = null,
 };
 
 pub const DistortionTuning = struct {

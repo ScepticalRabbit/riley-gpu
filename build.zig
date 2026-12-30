@@ -261,6 +261,119 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run_cmd.step);
     }
 
+    const BenchEntry = struct {
+        name: []const u8,
+        step_name: []const u8,
+        description: []const u8,
+        source_path: []const u8,
+    };
+
+    const benchmarks = [_]BenchEntry{
+        .{
+            .name = "fullraster",
+            .step_name = "bench-fullraster",
+            .description = "Full-sensor raster throughput benchmark",
+            .source_path = "src/bench_fullraster.zig",
+        },
+        .{
+            .name = "geom",
+            .step_name = "bench-geom",
+            .description = "Geometry preprocessing throughput benchmark",
+            .source_path = "src/bench_geom.zig",
+        },
+        .{
+            .name = "sphere2000",
+            .step_name = "bench-sphere2000",
+            .description = "Sphere 2000 hull ablation benchmark",
+            .source_path = "src/bench_sphere2000.zig",
+        },
+        .{
+            .name = "sphere2000zoom",
+            .step_name = "bench-sphere2000zoom",
+            .description = "Zoomed sphere 2000 benchmark",
+            .source_path = "src/bench_sphere2000zoom.zig",
+        },
+        .{
+            .name = "dicuq",
+            .step_name = "bench-dicuq",
+            .description = "Stereo DIC UQ GPU CU and host thread scaling benchmark",
+            .source_path = "src/bench_dicuq.zig",
+        },
+        .{
+            .name = "tiltraster",
+            .step_name = "bench-tiltraster",
+            .description = "Tilted raster throughput benchmark",
+            .source_path = "src/bench_tiltraster.zig",
+        },
+        .{
+            .name = "dist_psf",
+            .step_name = "bench-dist-psf",
+            .description = "Distortion and PSF benchmark",
+            .source_path = "src/bench_dist_psf.zig",
+        },
+        .{
+            .name = "multiroot_raster",
+            .step_name = "bench-multiroot-raster",
+            .description = "Multi-root synthetic raster benchmark",
+            .source_path = "src/bench_multiroot_raster.zig",
+        },
+        .{
+            .name = "multiroot_meshes",
+            .step_name = "bench-multiroot-meshes",
+            .description = "Multi-root mesh benchmark",
+            .source_path = "src/bench_multiroot_meshes.zig",
+        },
+        .{
+            .name = "buffer_psf",
+            .step_name = "bench-buffer-psf",
+            .description = "Subpixel buffer and PSF benchmark",
+            .source_path = "src/bench_buffer_psf.zig",
+        },
+        .{
+            .name = "cylinder_tess_acc",
+            .step_name = "bench-cylinder-tess-acc",
+            .description = "Cylinder sub-tessellation accuracy benchmark",
+            .source_path = "src/bench_cylinder_tess_acc.zig",
+        },
+        .{
+            .name = "cylinder_tess_rend",
+            .step_name = "bench-cylinder-tess-rend",
+            .description = "Cylinder sub-tessellation render speed benchmark",
+            .source_path = "src/bench_cylinder_tess_rend.zig",
+        },
+    };
+
+    const prec_tag = @tagName(precision_opt);
+    for (benchmarks) |entry| {
+        const exe_mod = b.createModule(.{
+            .root_source_file = b.path(entry.source_path),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "luca", .module = luca_mod },
+                .{ .name = "rileygpu", .module = rileygpu_mod },
+                .{ .name = "riley_hip_c", .module = hip_c_mod },
+            },
+        });
+
+        const exe_name = b.fmt("bench_{s}_{s}", .{ entry.name, prec_tag });
+        const exe = b.addExecutable(.{
+            .name = exe_name,
+            .root_module = exe_mod,
+        });
+        const install_exe = b.addInstallArtifact(exe, .{});
+        const install_step = b.step(
+            b.fmt("install-{s}", .{entry.step_name}),
+            b.fmt("Install {s}", .{entry.description}),
+        );
+        install_step.dependOn(&install_exe.step);
+
+        const run_cmd = b.addRunArtifact(exe);
+        const run_step = b.step(entry.step_name, entry.description);
+        run_step.dependOn(&run_cmd.step);
+    }
+
     const tests = [_]TestEntry{
         .{
             .step_name = "test-verif",

@@ -163,6 +163,7 @@ typedef struct RileyHipCameraF64 {
     uint32_t pixels_num_y;
     uint32_t sub_sample;
     uint32_t tile_size;
+    uint32_t gpu_cu_count;
     uint32_t solver_mode;
     uint32_t hull_mode;
     uint32_t hull_fallback;
@@ -218,6 +219,7 @@ typedef struct RileyHipCameraF32 {
     uint32_t pixels_num_y;
     uint32_t sub_sample;
     uint32_t tile_size;
+    uint32_t gpu_cu_count;
     uint32_t solver_mode;
     uint32_t hull_mode;
     uint32_t hull_fallback;

@@ -237,8 +237,15 @@ struct PersistentSceneState {
     size_t tile_refs_cap = 0;
     T *d_image = nullptr;
     size_t image_cap = 0;
+    hipStream_t cu_stream = nullptr;
+    uint32_t cached_cu_count = 0;
 
     void release() {
+        if (cu_stream != nullptr) {
+            (void)hipStreamDestroy(cu_stream);
+            cu_stream = nullptr;
+            cached_cu_count = 0;
+        }
         if (meshes) {
             for (size_t mm = 0; mm < meshes_num; ++mm) {
                 meshes[mm].release();
@@ -694,6 +701,33 @@ int run_scene_raster_frame(
         state->image_cap = img_count;
     }
 
+    if (camera_in->gpu_cu_count != state->cached_cu_count) {
+        if (state->cu_stream != nullptr) {
+            (void)hipStreamDestroy(state->cu_stream);
+            state->cu_stream = nullptr;
+        }
+        state->cached_cu_count = 0;
+        if (camera_in->gpu_cu_count > 0) {
+            uint32_t cu_mask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            const uint32_t max_bits = 256;
+            const uint32_t limit = (camera_in->gpu_cu_count < max_bits)
+                ? camera_in->gpu_cu_count
+                : max_bits;
+            for (uint32_t bit = 0; bit < limit; ++bit) {
+                cu_mask[bit / 32] |= (1u << (bit % 32));
+            }
+            const uint32_t mask_words = (limit + 31) / 32;
+            if (hipExtStreamCreateWithCUMask(
+                    &state->cu_stream, mask_words, cu_mask
+                ) != hipSuccess)
+            {
+                return RILEY_HIP_ERR_RUNTIME;
+            }
+            state->cached_cu_count = camera_in->gpu_cu_count;
+        }
+    }
+    const hipStream_t stream = state->cu_stream;
+
     if (hipMemset(state->d_tile_counts, 0, total_tiles * sizeof(uint32_t)) != hipSuccess) {
         return RILEY_HIP_ERR_RUNTIME;
     }
@@ -897,7 +931,7 @@ int run_scene_raster_frame(
                 grid,
                 block,
                 0,
-                0,
+                stream,
                 cam,
                 src.mesh_type,
                 src.nodes_num,
@@ -917,7 +951,7 @@ int run_scene_raster_frame(
                     grid,
                     block,
                     0,
-                    0,
+                    stream,
                     src.elems_num,
                     src.nodes_per_elem,
                     dst.d_coords_proj,
@@ -934,7 +968,7 @@ int run_scene_raster_frame(
                         grid,
                         block,
                         0,
-                        0,
+                        stream,
                         src.elems_num,
                         src.nodes_per_elem,
                         dst.d_coords_proj,
@@ -948,7 +982,7 @@ int run_scene_raster_frame(
                         grid,
                         block,
                         0,
-                        0,
+                        stream,
                         src.elems_num,
                         src.nodes_per_elem,
                         dst.d_coords_proj,
@@ -962,7 +996,7 @@ int run_scene_raster_frame(
                     grid,
                     block,
                     0,
-                    0,
+                    stream,
                     src.elems_num,
                     src.nodes_per_elem,
                     dst.d_connect,
@@ -981,7 +1015,7 @@ int run_scene_raster_frame(
                 grid,
                 block,
                 0,
-                0,
+                stream,
                 cam,
                 src.mesh_type,
                 src.elems_num,
@@ -1005,7 +1039,7 @@ int run_scene_raster_frame(
                 grid,
                 block,
                 0,
-                0,
+                stream,
                 src.elems_num,
                 tiles_x,
                 dst.d_bounds,
@@ -1143,7 +1177,7 @@ int run_scene_raster_frame(
                 grid,
                 block,
                 0,
-                0,
+                stream,
                 static_cast<uint32_t>(mm),
                 src.elems_num,
                 tiles_x,
@@ -1184,7 +1218,7 @@ int run_scene_raster_frame(
             grid,
             block,
             0,
-            0,
+            stream,
             cam,
             tiles_x,
             state->d_views,
@@ -1296,7 +1330,7 @@ int run_scene_raster_frame(
                     rgrid,
                     rblock,
                     0,
-                    0,
+                    stream,
                     cam,
                     tiles_x,
                     pad_w_px,
@@ -1327,7 +1361,7 @@ int run_scene_raster_frame(
                         xgrid,
                         pblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_buf,
                         d_psf_wx,
                         cam.out_channels,
@@ -1343,7 +1377,7 @@ int run_scene_raster_frame(
                         dim3(b_len),
                         tblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_tmp,
                         d_psf_wy,
                         cam.out_channels,
@@ -1366,7 +1400,7 @@ int run_scene_raster_frame(
                         dim3(b_len),
                         tblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_buf,
                         d_psf_w2d,
                         cam.out_channels,
@@ -1480,7 +1514,7 @@ int run_scene_raster_frame(
                     sgrid,
                     pblock,
                     0,
-                    0,
+                    stream,
                     cam,
                     tiles_x,
                     pad_w_px,
@@ -1506,7 +1540,7 @@ int run_scene_raster_frame(
                         xgrid,
                         pblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_buf,
                         d_psf_wx,
                         cam.out_channels,
@@ -1523,7 +1557,7 @@ int run_scene_raster_frame(
                         pgrid,
                         pblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_tmp,
                         d_psf_wy,
                         cam.out_channels,
@@ -1544,7 +1578,7 @@ int run_scene_raster_frame(
                         pgrid,
                         pblock,
                         0,
-                        0,
+                        stream,
                         d_subpx_buf,
                         d_psf_w2d,
                         cam.out_channels,
