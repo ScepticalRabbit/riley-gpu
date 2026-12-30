@@ -293,6 +293,38 @@ Note: `Excl Init H2D` subtracts one-time `GPU Setup H2D` (CSV column `E2E Excl I
 | `quad8_nodal_grey` | 21.292 | 75.15 | 4.69 | 22.594 | 70.82 | 4.42 | **1.06x** |
 | `quad9_nodal_grey` | 21.604 | 74.06 | 4.62 | 23.202 | 68.96 | 4.30 | **1.07x** |
 
+#### Table 2 — GPU vs CPU 8T (`f32`) **Excluding Host-to-Device (H2D) Transfer**
+
+**`bench1_fullraster` (`1600×1000`, `sub_sample = 1`, all 15 paper cases)**
+
+| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | CPU 8T E2E (ms) | vs CPU 8T (Excl Init) | vs CPU 8T (Excl All H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 1.771 | 903.49 | 1.767 | 905.48 | 4.182 | **2.36x** | **2.37x** |
+| `tri3_tex8_grey_cubic_catmull_rom_direct` | 3.997 | 400.28 | 3.508 | 456.09 | 5.819 | **1.46x** | **1.66x** |
+| `tri3_tex8_grey_cubic_catmull_rom_lut_lerp` | 3.781 | 423.20 | 3.275 | 488.55 | 6.523 | **1.73x** | **1.99x** |
+| `tri6_nodal_grey` | 4.030 | 397.06 | 4.028 | 397.25 | 5.516 | **1.37x** | **1.37x** |
+| `tri6_tex8_grey_cubic_catmull_rom_direct` | 5.742 | 278.67 | 5.241 | 305.26 | 7.286 | **1.27x** | **1.39x** |
+| `tri6_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.552 | 288.16 | 5.060 | 316.21 | 8.920 | **1.61x** | **1.76x** |
+| `quad4_nodal_grey` | 2.506 | 638.41 | 2.503 | 639.35 | 6.107 | **2.44x** | **2.44x** |
+| `quad4_tex8_grey_cubic_catmull_rom_direct` | 4.239 | 377.45 | 3.750 | 426.67 | 7.950 | **1.88x** | **2.12x** |
+| `quad4_tex8_grey_cubic_catmull_rom_lut_lerp` | 4.059 | 394.15 | 3.575 | 447.61 | 9.544 | **2.35x** | **2.67x** |
+| `quad8_nodal_grey` | 4.184 | 382.37 | 4.179 | 382.87 | 7.713 | **1.84x** | **1.85x** |
+| `quad8_tex8_grey_cubic_catmull_rom_direct` | 5.888 | 271.74 | 5.340 | 299.64 | 9.582 | **1.63x** | **1.79x** |
+| `quad8_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.711 | 280.14 | 5.225 | 306.21 | 10.834 | **1.90x** | **2.07x** |
+| `quad9_nodal_grey` | 3.624 | 441.49 | 3.622 | 441.81 | 7.077 | **1.95x** | **1.95x** |
+| `quad9_tex8_grey_cubic_catmull_rom_direct` | 5.666 | 282.37 | 5.168 | 309.62 | 9.085 | **1.60x** | **1.76x** |
+| `quad9_tex8_grey_cubic_catmull_rom_lut_lerp` | 5.433 | 294.48 | 4.947 | 323.44 | 10.480 | **1.93x** | **2.12x** |
+
+**`bench2_geom` (`1600×1000`, ~100k elements, `nodal_grey`)**
+
+| Case | Excl Init H2D (ms) | Excl Init TP (MPx/s) | Excl Init Geom TP (MElem/s) | Excl All H2D (ms) | Excl All TP (MPx/s) | Excl All Geom TP (MElem/s) | CPU 8T E2E (ms) | vs CPU 8T (Excl Init) | vs CPU 8T (Excl All H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 7.614 | 210.13 | 13.18 | 7.585 | 210.95 | 13.23 | 10.597 | **1.39x** | **1.40x** |
+| `tri6_nodal_grey` | 18.045 | 88.66 | 5.56 | 17.487 | 91.50 | 5.74 | 23.707 | **1.31x** | **1.36x** |
+| `quad4_nodal_grey` | 9.307 | 171.91 | 10.73 | 8.881 | 180.17 | 11.24 | 14.405 | **1.55x** | **1.62x** |
+| `quad8_nodal_grey` | 19.031 | 84.07 | 5.25 | 18.323 | 87.32 | 5.45 | 22.594 | **1.19x** | **1.23x** |
+| `quad9_nodal_grey` | 19.331 | 82.77 | 5.17 | 18.666 | 85.72 | 5.35 | 23.202 | **1.20x** | **1.24x** |
+
 ---
 
 ## 5. Tier 3 — Advanced & Algorithmic GPU Optimisations
