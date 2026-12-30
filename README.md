@@ -40,6 +40,8 @@ All suites default to `f64` precision (matching native Riley) and can also be ru
 | `zig build test-verif` | Analytic visibility, depth ordering, winding, all 5 element types, and tilted perspective nodal reprojection. |
 | `zig build test-basic` | HIP smoke tests (`f64`/`f32`), `rasterIntoGPU`, `oneelem`, `twoshapes`, and all 6 `featurezoo` cameras (including PSF). |
 | `zig build test-full` | Full GPU parity suite (PSF, distortion, ShaderPipe, all 8 texture samplers, all 9 builtins, procedural speckles, subtess, tiling, I/O) against CPU Riley gold (`-Dfull-gold-dir=../riley-raster/gold` by default). |
+| `zig build test-demos` | Compare all 16 migrated GPU demos (`out/demo*`) against CPU Riley demo outputs (`-Dcpu-riley-dir=../riley-raster` by default). |
+| `zig build run-all-demos -Doptimize=ReleaseFast` | Run all 16 migrated Riley demos on the HIP GPU. |
 | `zig build test-verif-basic -Dprecision=f32` | Run the full verification + basic suites in `f32`. |
 
 ## Zig API

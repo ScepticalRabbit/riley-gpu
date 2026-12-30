@@ -5,28 +5,32 @@
 // Licensed under the MIT License (see LICENSE file for details)
 // --------------------------------------------------------------------------------------
 const std = @import("std");
+const testsuites = @import("dev_support/testsuites.zig");
 const visibility = @import("tests/test_verif_visibility.zig");
 const elements = @import("tests/test_verif_elements.zig");
 const material = @import("tests/test_verif_material.zig");
 const fold_gate = @import("tests/test_verif_fold_gate.zig");
 const distort_oracle = @import("tests/test_verif_distortion_oracle.zig");
 
-test "verif E: visibility, depth ordering, and winding" {
-    try visibility.run(std.testing.allocator, std.testing.io);
-}
+test "verification test suite" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    testsuites.beginSuiteRun();
 
-test "verif core: all 5 element types and constant/nodal/elem shaders" {
-    try elements.run(std.testing.allocator, std.testing.io);
-}
+    try testsuites.printStatus(io, "\nRunning GPU verification test suite.\n\n", .{});
+    try testsuites.runCase("visibility", allocator, io, visibility.run);
+    try testsuites.runCase("elements", allocator, io, elements.run);
+    try testsuites.runCase("material", allocator, io, material.run);
+    try testsuites.runCase("fold_gate", allocator, io, fold_gate.run);
+    try testsuites.runCase("distortion_oracle", allocator, io, distort_oracle.run);
 
-test "verif A1/C1: perspective-tilted analytic nodal reprojection" {
-    try material.run(std.testing.allocator, std.testing.io);
-}
-
-test "verif F: production strip folds (1196 analytic multi-root probes)" {
-    try fold_gate.run(std.testing.allocator, std.testing.io);
-}
-
-test "verif A2/C2: distortion oracle CSVs & GPU distorted material reprojection" {
-    try distort_oracle.run(std.testing.allocator, std.testing.io);
+    const end = std.Io.Clock.Timestamp.now(io, .awake);
+    const elapsed_s = testsuites.durationToSeconds(start, end);
+    try testsuites.printStatus(
+        io,
+        "\nGPU verification test suite complete. Took {d:.3} seconds.\n\n",
+        .{elapsed_s},
+    );
+    try testsuites.finishSuiteRun(io);
 }

@@ -43,6 +43,8 @@ Tracks features completed and remaining to bring `riley-gpu` to full parity with
     - [x] `test_full_texture_shader` (all 8 samplers × direct/LUT lerp vs `full_texture` gold + all 9 builtins mono & RGB vs `full_shader` gold + `nodal`/`elemental`/`indexed` UVs)
     - [x] `test_full_speckles_extras` (GPU procedural speckles vs Luca CPU + tile-size invariance + `subtess_divs` + BMP/TIFF/FIMG disk output)
 
+  - [x] `zig build test-demos` (all 16 migrated Riley demos, 251 output files verified against CPU Riley `../riley-raster/out/demo*`)
+
 ---
 
 ## Remaining Items (Optional / Polish / Performance Phase)
@@ -53,7 +55,6 @@ Tracks features completed and remaining to bring `riley-gpu` to full parity with
 ### 2. Minor Coverage & Convenience Extras
 - [ ] Nearest-LUT texture mode (`.lut` without lerp) and `TexDataDyn` dynamic-channel textures
 - [ ] Standalone verification drivers (`test_verif_solver`, `test_verif_atoc`, `test_verif_distortion_roundtrip`, `test_verif_multiroot`) and negative-path input validation suite (`test_full_input_verif`)
-- [ ] Additional demos (`demo02a_rabbits_mono`, `demo03_dicuq`, `demo04_stereocal`, `demo05_cameramodels`)
 
 ### 3. GPU Performance & Telemetry (Next Phase — see `log/todo_riley_perf.md`)
 - [ ] Per-stage GPU timing capture (`report.zig` / `hipEvent_t`)

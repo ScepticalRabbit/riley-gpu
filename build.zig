@@ -60,6 +60,12 @@ pub fn build(b: *std.Build) void {
         "Path to CPU Riley full gold directory (default: ../riley-raster/gold)",
     ) orelse "../riley-raster/gold";
 
+    const cpu_riley_dir = b.option(
+        []const u8,
+        "cpu-riley-dir",
+        "Path to CPU Riley checkout for demo parity checks (default: ../riley-raster)",
+    ) orelse "../riley-raster";
+
     const opts = b.addOptions();
     opts.addOption(buildoptions.Options, "values", .{
         .precision = precision_opt,
@@ -67,6 +73,7 @@ pub fn build(b: *std.Build) void {
         .tol_tuning = tol_tuning_opt,
     });
     opts.addOption([]const u8, "full_gold_dir", full_gold_dir);
+    opts.addOption([]const u8, "cpu_riley_dir", cpu_riley_dir);
     const build_options_mod = opts.createModule();
 
     const luca_dep = b.dependency("luca", .{
@@ -127,14 +134,99 @@ pub fn build(b: *std.Build) void {
 
     const demos = [_]RunEntry{
         .{
+            .step_name = "demo00-quickstart",
+            .description = "Run quickstart demo on HIP GPU",
+            .source_path = "src/demo00_quickstart.zig",
+        },
+        .{
+            .step_name = "demo00b-procedural-quickstart",
+            .description = "Run procedural speckle quickstart demo on HIP GPU",
+            .source_path = "src/demo00b_procedural_quickstart.zig",
+        },
+        .{
             .step_name = "demo00-quickstart-gpu",
             .description = "Run the quickstart HIP GPU rasterisation demo",
             .source_path = "src/demo00_quickstart_gpu.zig",
         },
         .{
+            .step_name = "demo01-sphere",
+            .description = "Run sphere demo on HIP GPU",
+            .source_path = "src/demo01_sphere.zig",
+        },
+        .{
+            .step_name = "demo01b-procedural-sphere",
+            .description = "Run procedural speckle sphere demo on HIP GPU",
+            .source_path = "src/demo01b_procedural_sphere.zig",
+        },
+        .{
             .step_name = "demo01-nodal-elem-gpu",
             .description = "Run nodal and element shader HIP GPU demo across all element types",
             .source_path = "src/demo01_nodal_elem_gpu.zig",
+        },
+        .{
+            .step_name = "demo02a-rabbits-mono",
+            .description = "Run mono rabbits demo on HIP GPU",
+            .source_path = "src/demo02a_rabbits_mono.zig",
+        },
+        .{
+            .step_name = "demo02b-rabbits-rgb",
+            .description = "Run RGB rabbits demo on HIP GPU",
+            .source_path = "src/demo02b_rabbits_rgb.zig",
+        },
+        .{
+            .step_name = "demo02c-rabbits-fields",
+            .description = "Run multifield rabbits demo on HIP GPU",
+            .source_path = "src/demo02c_rabbits_fields.zig",
+        },
+        .{
+            .step_name = "demo02d-rabbit-procedural",
+            .description = "Run procedural rabbit demo on HIP GPU",
+            .source_path = "src/demo02d_rabbit_procedural.zig",
+        },
+        .{
+            .step_name = "demo03-dicuq",
+            .description = "Run stereo DIC UQ demo on HIP GPU",
+            .source_path = "src/demo03_dicuq.zig",
+        },
+        .{
+            .step_name = "demo04-stereocal",
+            .description = "Run stereo calibration plate demo on HIP GPU",
+            .source_path = "src/demo04_stereocal.zig",
+        },
+        .{
+            .step_name = "demo05-cameramodels",
+            .description = "Run camera distortion models demo on HIP GPU",
+            .source_path = "src/demo05_cameramodels.zig",
+        },
+        .{
+            .step_name = "demo06-featurezoo",
+            .description = "Run 6-mesh feature zoo demo on HIP GPU",
+            .source_path = "src/demo06_featurezoo.zig",
+        },
+        .{
+            .step_name = "demo07-shaderpipe-quickstart",
+            .description = "Run shader pipe quickstart demo on HIP GPU",
+            .source_path = "src/demo07_shaderpipe_quickstart.zig",
+        },
+        .{
+            .step_name = "demo08-shaderpipe-gallery",
+            .description = "Run shader pipe gallery demo on HIP GPU",
+            .source_path = "src/demo08_shaderpipe_gallery.zig",
+        },
+        .{
+            .step_name = "demo09-diciruq",
+            .description = "Run IR + DIC UQ demo on HIP GPU",
+            .source_path = "src/demo09_diciruq.zig",
+        },
+        .{
+            .step_name = "demo10-sphere-lit",
+            .description = "Run lit sphere demo on HIP GPU",
+            .source_path = "src/demo10_sphere_lit.zig",
+        },
+        .{
+            .step_name = "run-all-demos",
+            .description = "Run all 16 Riley demos on HIP GPU",
+            .source_path = "src/run_all_demos.zig",
         },
     };
 
@@ -179,6 +271,11 @@ pub fn build(b: *std.Build) void {
             .description = "Run the full GPU parity suite against CPU Riley full gold",
             .source_path = "src/test_full.zig",
         },
+        .{
+            .step_name = "test-demos",
+            .description = "Run all migrated demos and verify parity against CPU Riley outputs",
+            .source_path = "src/test_demos.zig",
+        },
     };
 
     for (tests) |entry| {
@@ -192,10 +289,22 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "rileygpu", .module = rileygpu_mod },
             },
         });
+        test_mod.addImport("default_test_runner", b.createModule(.{
+            .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        }));
         const test_exe = b.addTest(.{
+            .name = entry.step_name,
             .root_module = test_mod,
+            .test_runner = .{
+                .path = b.path("src/dev_support/testrunner.zig"),
+                .mode = .simple,
+            },
         });
         const run_test = b.addRunArtifact(test_exe);
+        run_test.stdio = .inherit;
+        run_test.has_side_effects = true;
         const step = b.step(entry.step_name, entry.description);
         step.dependOn(&run_test.step);
     }

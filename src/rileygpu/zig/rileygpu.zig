@@ -37,31 +37,110 @@ pub const maths = struct {
 pub const dataio = struct {
     pub const loadCsvLines = luca.csvio.loadCsvLines;
     pub const loadScalarCsv2D = luca.csvio.loadScalarCsv2D;
-    pub const loadSimData = luca.meshio.loadSimData;
+    pub const SimDataFiles = luca.SimDataFiles;
     pub const SimData = luca.SimData;
+    pub const loadSimData = luca.meshio.loadSimData;
+    pub const loadMultiSimData = luca.meshio.loadMultiSimData;
+    pub const UVMap = luca.UVMap;
     pub const loadUVMap = luca.uvio.loadUVMap;
-    pub const loadImage = luca.imageio.loadImage;
-    pub const loadFIMG = luca.imageio.loadFIMG;
-    pub const saveImage = luca.imageio.saveImage;
     pub const ImageFormat = luca.ImageFormat;
     pub const ImageSaveOpts = luca.ImageSaveOpts;
+    pub const CodePacking = luca.CodePacking;
+    pub const loadImage = luca.imageio.loadImage;
+    pub const saveImage = luca.imageio.saveImage;
+    pub const loadFIMG = luca.imageio.loadFIMG;
+    pub const saveCamera = luca.cameraio.saveCamera;
+    pub const LoadedCamera = luca.LoadedCamera;
+    pub const saveStereoPair = luca.cameraio.saveStereoPair;
+    pub const LoadedStereoPair = luca.LoadedStereoPair;
 };
 
 pub const ops = struct {
+    pub const AxisAnchor = luca.sceneops.AxisAnchor;
+    pub const Bounds3D = luca.sceneops.Bounds3D;
+    pub const MeshGroupSpan = luca.sceneops.MeshGroupSpan;
+    pub const MeshGroup = luca.sceneops.MeshGroup;
+    pub const GridSpec = luca.sceneops.GridSpec;
+    pub const OverlapDirection = luca.sceneops.OverlapDirection;
+    pub const BoundsOverlapSpec = luca.sceneops.BoundsOverlapSpec;
+    pub const RadialAxis = luca.sceneops.RadialAxis;
+    pub const RadialSpec = luca.sceneops.RadialSpec;
+    pub const selectFirstLastFrameIndices = luca.sceneops.selectFirstLastFrameIndices;
+    pub const selectEvenlySpacedFrameIndices = luca.sceneops.selectEvenlySpacedFrameIndices;
+    pub const selectFieldFrames = luca.sceneops.selectFieldFrames;
+    pub const meshGroupSpan = luca.sceneops.meshGroupSpan;
+    pub const meshGroupSingle = luca.sceneops.meshGroupSingle;
+    pub const meshGroupLen = luca.sceneops.meshGroupLen;
+    pub const duplicateCoords = luca.sceneops.duplicateCoords;
+    pub const duplicateMeshInstance = luca.sceneops.duplicateMeshInstance;
+    pub const duplicateMeshInstances = luca.sceneops.duplicateMeshInstances;
+    pub const duplicateMeshGroup = luca.sceneops.duplicateMeshGroup;
+    pub const appendMeshGroupDuplicate = luca.sceneops.appendMeshGroupDuplicate;
     pub const boundsForCoords = luca.sceneops.boundsForCoords;
     pub const boundsForMeshes = luca.sceneops.boundsForMeshes;
+    pub const boundsForMeshGroup = luca.sceneops.boundsForMeshGroup;
+    pub const meanCenter = luca.sceneops.meanCenter;
     pub const boundsCenter = luca.sceneops.boundsCenter;
     pub const boundsCenterOverMeshes = luca.sceneops.boundsCenterOverMeshes;
+    pub const extentInRotatedFrame = luca.sceneops.extentInRotatedFrame;
+    pub const extentInRotatedFrameOverMeshes = luca.sceneops.extentInRotatedFrameOverMeshes;
+    pub const transformCoords = luca.sceneops.transformCoords;
+    pub const moveMesh = luca.sceneops.moveMesh;
+    pub const moveMeshGroup = luca.sceneops.moveMeshGroup;
+    pub const translateCoords = luca.sceneops.translateCoords;
+    pub const translateMesh = luca.sceneops.translateMesh;
+    pub const translateMeshes = luca.sceneops.translateMeshes;
+    pub const translateMeshGroup = luca.sceneops.translateMeshGroup;
+    pub const centerCoordsAt = luca.sceneops.centerCoordsAt;
+    pub const centerMeshAt = luca.sceneops.centerMeshAt;
     pub const centerMeshGroupAt = luca.sceneops.centerMeshGroupAt;
-    pub const meshGroupSingle = luca.sceneops.meshGroupSingle;
+    pub const positionCoordsRelative = luca.sceneops.positionCoordsRelative;
+    pub const positionMeshRelative = luca.sceneops.positionMeshRelative;
+    pub const alignMeshGroupToMeshGroup = luca.sceneops.alignMeshGroupToMeshGroup;
+    pub const overlapMeshGroupBounds = luca.sceneops.overlapMeshGroupBounds;
+    pub const arrangeMeshesGrid = luca.sceneops.arrangeMeshesGrid;
+    pub const arrangeMeshGroupsGrid = luca.sceneops.arrangeMeshGroupsGrid;
+    pub const arrangeMeshesLine = luca.sceneops.arrangeMeshesLine;
+    pub const arrangeMeshGroupsLine = luca.sceneops.arrangeMeshGroupsLine;
+    pub const arrangeMeshesRadial = luca.sceneops.arrangeMeshesRadial;
+    pub const arrangeMeshGroupsRadial = luca.sceneops.arrangeMeshGroupsRadial;
+
+    pub const toOpenGLInput = luca.cameraframeops.toOpenGLInput;
+    pub const calcPlaneMetrics = luca.cameraframeops.calcPlaneMetrics;
+    pub const coverageToFovScale = luca.cameraframeops.coverageToFovScale;
+    pub const fovScaleToCoverage = luca.cameraframeops.fovScaleToCoverage;
+    pub const fovFromCamRot = luca.cameraframeops.fovFromCamRot;
+    pub const fovFromCamRotOverMeshes = luca.cameraframeops.fovFromCamRotOverMeshes;
+    pub const calcSensorSize = luca.cameraframeops.calcSensorSize;
+    pub const imageDistFromFov = luca.cameraframeops.imageDistFromFov;
+    pub const calcFOVScaling = luca.cameraframeops.calcFOVScaling;
+    pub const calcCamPos = luca.cameraframeops.calcCamPos;
+    pub const lookAtPoint = luca.cameraframeops.lookAtPoint;
+    pub const imageDistFrameCoords = luca.cameraframeops.imageDistFrameCoords;
+    pub const imageDistFrameCoordsTarg = luca.cameraframeops.imageDistFrameCoordsTarg;
+    pub const imageDistFrameMeshes = luca.cameraframeops.imageDistFrameMeshes;
+    pub const imageDistFrameMeshesTarg = luca.cameraframeops.imageDistFrameMeshesTarg;
+    pub const posFrameCoords = luca.cameraframeops.posFrameCoords;
+    pub const posFrameCoordsTarg = luca.cameraframeops.posFrameCoordsTarg;
+    pub const posFrameMesh = luca.cameraframeops.posFrameMesh;
+    pub const posFrameMeshes = luca.cameraframeops.posFrameMeshes;
+    pub const posFrameMeshesTarg = luca.cameraframeops.posFrameMeshesTarg;
+    pub const posOrbitCam = luca.cameraframeops.posOrbitCam;
+    pub const posStereoPair = luca.cameraframeops.posStereoPair;
+    pub const calcPixelResolution = luca.cameraframeops.calcPixelResolution;
+    pub const imageDistFillFrameFromRot = luca.cameraframeops.imageDistFillFrameFromRot;
+    pub const posFillFrameFromRot = luca.cameraframeops.posFillFrameFromRot;
     pub const posFillFrameFromRotAndTarg = luca.cameraframeops.posFillFrameFromRotAndTarg;
     pub const posFillFrameFromRotOverMeshes = luca.cameraframeops.posFillFrameFromRotOverMeshes;
     pub const posFillFrameFromRotOverMeshesAndTarg =
         luca.cameraframeops.posFillFrameFromRotOverMeshesAndTarg;
-    pub const calcCamPos = luca.cameraframeops.calcCamPos;
-    pub const imageDistFromFov = luca.cameraframeops.imageDistFromFov;
+
     pub const stageSource = luca.shaderops.stageSource;
+    pub const identityRGB = luca.shaderops.identityRGB;
     pub const identityMulti = luca.shaderops.identityMulti;
+    pub const monoToPipeSource = luca.shaderops.monoToPipeSource;
+    pub const resolverIdentity = luca.shaderpipe.resolverIdentity;
+    pub const getScaleMax = luca.imageops.getScaleMax;
 };
 
 // --------------------------------------------------------------------------------------
@@ -100,7 +179,16 @@ pub const Register = luca.Register;
 pub const RegisterKind = luca.RegisterKind;
 pub const ResolverInput = luca.ResolverInput;
 pub const ResolverOp = luca.ResolverOp;
+pub const SpectralBandResponse = luca.SpectralBandResponse;
 pub const LookupTable = luca.LookupTable;
+pub const SeparablePSF = luca.SeparablePSF;
+pub const PixelBoxPSF = luca.PixelBoxPSF;
+pub const GaussianPSF = luca.GaussianPSF;
+pub const AnisotropicGaussianPSF = luca.AnisotropicGaussianPSF;
+pub const FrameFitMode = luca.FrameFitMode;
+pub const OrbitCam = luca.OrbitCam;
+pub const StereoPairPosRot = luca.StereoPairPosRot;
+pub const CameraPlaneMetrics = luca.CameraPlaneMetrics;
 pub const SpeckleInput = luca.SpeckleInput;
 pub const SpeckleParams = luca.SpeckleParams;
 pub const Disk2DParams = luca.Disk2DParams;
@@ -309,22 +397,17 @@ pub fn rasterIntoGPU(
                     frame_buf,
                     frame_dims[0..],
                 );
-                const base_name = try std.fmt.allocPrint(
-                    scratch_alloc,
-                    "cam{d}_frame{d}_field0",
-                    .{ cc, ff },
+                try luca.imageio.saveImages(
+                    user_io,
+                    out_dir,
+                    cc,
+                    ff,
+                    cam_prep.render_format.channels(),
+                    &frame_arr,
+                    if (cam_prep.render_format == .rgb) 3 else 1,
+                    cam_prep.output_files,
+                    config.output_name_format,
                 );
-                for (cam_prep.output_files) |save_opt| {
-                    try luca.imageio.saveImage(
-                        user_io,
-                        out_dir,
-                        base_name,
-                        &frame_arr,
-                        0,
-                        save_opt,
-                        out_chans,
-                    );
-                }
             }
         }
     }
@@ -1135,11 +1218,17 @@ fn applySpeckleDesc(
         .nine => 9,
     };
 
+    const scale_factors = luca.imageops.getScaleFactors(
+        sp_inp.scaling,
+        sp_inp.bits,
+        .{ .min = 0.0, .range = 1.0 },
+    );
+
     desc.shader_kind = hip_c.RILEY_HIP_SHADER_SPECKLE;
     desc.shader_channels = 1;
     try packUvCoords(scratch_alloc, mesh_inp, sp_inp.uvs, desc);
-    desc.shader_output_gain = sp_inp.output_gain;
-    desc.shader_output_offset = sp_inp.output_offset;
+    desc.shader_output_gain = scale_factors.mul * sp_inp.output_gain;
+    desc.shader_output_offset = scale_factors.add * sp_inp.output_gain + sp_inp.output_offset;
 
     desc.shader_extra_params[0] = @floatFromInt(switch (grid.pattern) {
         .disk => @as(u32, 0),

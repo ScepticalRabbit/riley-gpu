@@ -8,21 +8,31 @@ const std = @import("std");
 const rileygpu = @import("rileygpu");
 const luca = rileygpu.luca;
 const maths = rileygpu.maths;
+const testsuites = @import("dev_support/testsuites.zig");
 const oneelem = @import("tests/test_basic_oneelem.zig");
 const twoshapes = @import("tests/test_basic_twoshapes.zig");
 const featurezoo = @import("tests/test_basic_featurezoo.zig");
 const F = maths.F;
 
-test "basic oneelem: 30 deformed single-element cases vs CPU Riley gold" {
-    try oneelem.run(std.testing.allocator, std.testing.io);
-}
+test "basic test suite" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    testsuites.beginSuiteRun();
 
-test "basic twoshapes: 60 multi-shape shader & texture cases vs CPU Riley gold" {
-    try twoshapes.run(std.testing.allocator, std.testing.io);
-}
+    try testsuites.printStatus(io, "\nRunning GPU basic test suite.\n\n", .{});
+    try testsuites.runSuite("oneelem", allocator, io, oneelem.run);
+    try testsuites.runSuite("twoshapes", allocator, io, twoshapes.run);
+    try testsuites.runSuite("featurezoo", allocator, io, featurezoo.run);
 
-test "basic featurezoo: mixed 6-mesh mono & RGB scenes with distortion vs CPU Riley gold" {
-    try featurezoo.run(std.testing.allocator, std.testing.io);
+    const end = std.Io.Clock.Timestamp.now(io, .awake);
+    const elapsed_s = testsuites.durationToSeconds(start, end);
+    try testsuites.printStatus(
+        io,
+        "\nGPU basic test suite complete. Took {d:.3} seconds.\n\n",
+        .{elapsed_s},
+    );
+    try testsuites.finishSuiteRun(io);
 }
 
 test "basic HIP smoke add f64 and f32" {
