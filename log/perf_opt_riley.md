@@ -336,13 +336,13 @@ Note: `Excl Init H2D` subtracts one-time `GPU Setup H2D` (CSV column `E2E Excl I
   - **Massive regression on `bench1_fullraster`**: E2E gmean **0.893×** (`+5.2%` to `+19.8%`, 15/15 sig slower, `p <= 1.2e-4`), Raster gmean **0.848×** (`+6.9%` to `+31.3%`, 15/15 sig slower) due to `__shared__` occupancy/barrier overhead and `ds_read` latency on small-element (`direct_mode`) scenes already hot in L1/scalar cache.
   - **Slight benefit for larger element counts (`bench2_geom`, 100k elems)**: E2E gmean **1.056×** (3/5 sig faster: `tri3` `-4.9%`, `quad4` `-1.8%`, `quad9` `-8.8%`; 0 slower), Raster gmean **1.047×** (`tri3` `-12.9%`, `quad4` `-3.6%`, `quad9` `-2.2%`).
   - Reverted to keep `raster_tiles_fast_kernel` simple and regression-free on `bench1_fullraster`.
-- [ ] **SoA layout for `coords_proj_xyz` and hot `ElemBounds` (matched to wave32 access patterns)**
-  - A/B test separate `d_proj_x`, `d_proj_y`, `d_proj_z` and SoA hot AABB arrays for coalesced 128-byte cacheline fetches in `calc_elem_bounds_kernel` and `raster_tiles_kernel`.
-- [ ] **Early-Z / per-element `max_inv_z` depth culling before Newton solves**
-  - Store `max_inv_z` in the hot raster bounds struct; skip `solve_elem_hit` whenever `has_hit && elem_max_inv_z + depth_tol < best_inv_z`.
+- [x] **SoA layout for `coords_proj_xyz` and hot `ElemBounds` — TESTED & REVERTED** (`out/perf_opt_t3_2_soa_f32` vs `out/perf_opt_t2_f32`, 15 runs, Wilcoxon signed-rank)
+  - Split `coords_proj_xyz` into 3 128-byte-aligned SoA planes (`coords_proj_x/y/z`) inside `d_coords_proj`.
+  - **Regressed across both suites**: `bench1_fullraster` E2E gmean **0.978×** (0 faster, 11/15 sig slower), Raster **0.969×** (15/15 sig slower); `bench2_geom` E2E gmean **0.977×** (0 faster, 3/5 sig slower), Raster **0.959×** (5/5 sig slower, `tri3` +11.8%), Geom **0.985×** (4/5 sig slower).
+  - **Root cause**: Indexed node gathers (`connect[elem * N + nn]`) and uniform wave-wide node reads fetch `(x, y, z)` together; AoS keeps all 3 coords in 1 cacheline while SoA splits them across 3 separate cachelines. Same logic applies to 16-byte `float4` `ElemRasterBounds<T>`. Reverted.
+- [ ] **Early-Z / per-element `max_inv_z` depth culling before Newton solves** *(deferred: `bench1_fullraster` and `bench2_geom` are flat single-layer scenes without occluded overlapping depth layers; revisit for complex 3D scenes)*
 - [ ] **Evaluate mixed-precision (`f32` bounds/textures/shading + `f64` Newton) on `gfx1103`** *(deferred: `f32` accuracy quantification skipped for now; user will evaluate accuracy later)*
-- [ ] **Hardware-accelerated `hipTextureObject_t` for texture sampling**
-  - A/B test 2D block-linear `hipTextureObject_t` (using GPU texture L1 cache) for `tex8_grey` bicubic/Lanczos gathers against linear buffer loads, verifying exact numerical parity.
+- [ ] **Hardware-accelerated `hipTextureObject_t` for texture sampling** *(note: hardware linear filtering is not useful — Riley users rely on cubic/higher-order interpolation, not linear; only 2D point-sampled `tex2D` cache tiling or cubic-sampler optimisations are relevant)*
 
 ---
 
@@ -354,3 +354,58 @@ Revisit after `bench1_fullraster` and `bench2_geom` hit target GPU speedups:
 - [ ] Wave-coherent element-type / solver-mode bucketing for mixed-mesh scenes (`demo06`, `bench_multiroot_*`)
 - [ ] Async multi-stream frame pipelining (overlapping H2D, compute, D2H, and disk save for 63-frame `bench_dicuq`)
 - [ ] Dynamic active-tile workqueue / tile sorting for load-imbalanced curved scenes (`bench_sphere2000`, `bench_dicuq`)
+
+---
+
+## Texture Shaders
+
+Targeted optimisations for cubic and higher-order texture sampling in `src/rileygpu/hip/textureops_hip.hpp` (`tri3_tex8_catmull_*` raster is currently `2.07–2.36 ms` vs `0.63 ms` for `tri3_nodal_grey`, leaving `~1.5 ms` in the 4×4 cubic sampler):
+
+- [ ] **Hoist `tex_dtype` dispatch and row/col clamping out of the 4×4 / 6×6 fetch loop**
+  - Currently `fetch_texel_clamped()` is called 16× (4-tap) or 36× (6-tap) per pixel, repeating a 3-way `tex_dtype` branch, redundant row/col clamping, and 64-bit `size_t` address arithmetic on every tap.
+  - Hoist `tex_dtype` dispatch once outside the loop, precompute the 4 (or 6) clamped row pointers and column offsets, and add an unclamped interior fast path for the 99.9% non-border pixels.
+- [ ] **Branchless direct cubic polynomial weights in `eval_convo_weights`**
+  - Currently direct cubic kernels (`Catmull-Rom`, `Mitchell-Netravali`, `Cubic B-Spline`) run a 6-way `switch` + 2-way `if` per tap (8× per pixel).
+  - Since `frac ∈ [0, 1)`, evaluate all 4 weights via branchless Horner polynomials in `f` with exact partition of unity (`sum == 1`, eliminating the normalisation division).
+- [ ] **Point-sampled (`hipFilterModePoint`) 2D `hipTextureObject_t` for cubic texel gathers**
+  - Hardware linear filtering is not useful for Riley's cubic/higher-order workloads, but 2D block-linear `hipTextureObject_t` with `hipFilterModePoint` can be A/B tested to accelerate exact integer texel fetches inside the 4×4 / 6×6 cubic convolution loop via the GPU's 2D texture cache and hardware clamping.
+
+---
+
+## Current State: GPU vs 8-Thread CPU (`f32`, `ReleaseFast`, `1600×1000`, `sub_sample = 1`, median of 15 runs)
+
+Baseline: `out/perf_opt_t2_f32` vs CPU 8T `~/riley-raster/out/gpu_compare/`.
+- **Incl. H2D (True E2E)**: **1.60× gmean** across all 20 cases (`bench1_fullraster`: **1.75× gmean**, `1.25×–2.37×`; `bench2_geom`: **1.22× gmean**, `1.06×–1.50×`).
+- **Excl. All H2D**: **1.76× gmean** across all 20 cases (`bench1_fullraster`: **1.92× gmean**, `1.37×–2.67×`; `bench2_geom`: **1.36× gmean**, `1.23×–1.62×`).
+
+### `bench1_fullraster` (1–2 full-frame elements)
+
+| Case | GPU E2E (ms) | GPU Excl H2D (ms) | CPU 8T E2E (ms) | Speedup (Incl. H2D) | Speedup (Excl. H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 1.846 | 1.767 | 4.182 | **2.26x** | **2.37x** |
+| `tri3_tex8_catmull_direct` | 4.069 | 3.508 | 5.819 | **1.43x** | **1.66x** |
+| `tri3_tex8_catmull_lut_lerp` | 3.854 | 3.275 | 6.523 | **1.69x** | **1.99x** |
+| `tri6_nodal_grey` | 4.104 | 4.028 | 5.516 | **1.34x** | **1.37x** |
+| `tri6_tex8_catmull_direct` | 5.814 | 5.241 | 7.286 | **1.25x** | **1.39x** |
+| `tri6_tex8_catmull_lut_lerp` | 5.625 | 5.060 | 8.920 | **1.59x** | **1.76x** |
+| `quad4_nodal_grey` | 2.579 | 2.503 | 6.107 | **2.37x** | **2.44x** |
+| `quad4_tex8_catmull_direct` | 4.317 | 3.750 | 7.950 | **1.84x** | **2.12x** |
+| `quad4_tex8_catmull_lut_lerp` | 4.131 | 3.575 | 9.544 | **2.31x** | **2.67x** |
+| `quad8_nodal_grey` | 4.255 | 4.179 | 7.713 | **1.81x** | **1.85x** |
+| `quad8_tex8_catmull_direct` | 5.960 | 5.340 | 9.582 | **1.61x** | **1.79x** |
+| `quad8_tex8_catmull_lut_lerp` | 5.791 | 5.225 | 10.834 | **1.87x** | **2.07x** |
+| `quad9_nodal_grey` | 3.698 | 3.622 | 7.077 | **1.91x** | **1.95x** |
+| `quad9_tex8_catmull_direct` | 5.738 | 5.168 | 9.085 | **1.58x** | **1.76x** |
+| `quad9_tex8_catmull_lut_lerp` | 5.505 | 4.947 | 10.480 | **1.90x** | **2.12x** |
+
+### `bench2_geom` (~100k elements, `nodal_grey`)
+
+| Case | GPU E2E (ms) | GPU Excl H2D (ms) | CPU 8T E2E (ms) | GPU Geom TP (MElem/s) | CPU 8T Geom TP (MElem/s) | Speedup (Incl. H2D) | Speedup (Excl. H2D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tri3_nodal_grey` | 7.861 | 7.585 | 10.597 | 12.77 | 9.47 | **1.35x** | **1.40x** |
+| `tri6_nodal_grey` | 20.082 | 17.487 | 23.707 | 5.00 | 4.23 | **1.18x** | **1.36x** |
+| `quad4_nodal_grey` | 9.592 | 8.881 | 14.405 | 10.41 | 6.93 | **1.50x** | **1.62x** |
+| `quad8_nodal_grey` | 21.292 | 18.323 | 22.594 | 4.69 | 4.42 | **1.06x** | **1.23x** |
+| `quad9_nodal_grey` | 21.604 | 18.666 | 23.202 | 4.62 | 4.30 | **1.07x** | **1.24x** |
+
+**Target**: Achieve a **3× speedup vs 8-thread CPU on `f32` across all `bench1_fullraster` and `bench2_geom` cases**.

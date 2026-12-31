@@ -1,161 +1,254 @@
-# Riley GPU performance experiments after Tier 2
+# Riley GPU performance review and experiment plan
 
-This review extends [the optimisation roadmap](perf_opt_riley.md). It covers the HIP rasteriser from laptop integrated GPUs such as the Radeon 780M through discrete consumer GPUs such as the Radeon 9070 XT. All proposed gains are hypotheses. No new timings or hardware counters were collected for this review.
+**Goal.** Reach 3× the eight-thread CPU throughput in every fullraster and geom case, including initial uploads and output readback. The starting machine is a Ryzen 7 8845HS with Radeon 780M. The intended implementation spans consumer integrated and discrete AMD GPUs. The [ranked top ten](#top-ten-general-purpose-optimisations) at the end prioritise expected end-to-end impact and breadth regardless of implementation effort.
 
-**Start by measuring how many lanes actually solve each candidate.** For dense meshes, reduce unnecessary candidate traversal and partially occupied solver waves. For large elements, reduce the cost of each inverse mapping. In both cases, test whether recomputing the winning shape weights frees enough registers to improve throughput.
+This extends the [Tier 0–3 log](perf_opt_riley.md). All current costs below come from saved runs. Proposed savings remain hypotheses. No GPU experiments were run for this review.
 
-The [performance guide](../../styleguides/guides/performance_oriented_software_guide.md) in the sibling checkout informs the approach. Keep independent correctness checks, measure representative workloads, minimise data movement, resolve common dispatch choices early and retain only changes whose measured gains justify their complexity.
+## Scope and baseline
 
-## 1. Evidence and open questions
+The [benchmark generator](../data/bench/gen_bench_data.py#L126) constructs planar, regular meshes with midpoint nodes. These are useful throughput tests but weak tests of curved-element inversion. Exclude geometry reduction, flatness detection, regular-grid indexing, assumptions about UV alignment or single-layer visibility, and dedicated benchmark kernels. Retain every element's full geometric and interpolation order. General optimisations must handle perspective, deformations, arbitrary fields and UVs, overlapping elements and curved boundaries. Tune resource use on different devices without changing the mathematical problem.
 
-The following figures come from section 4.1 of the roadmap. They are Tier 2 ReleaseFast f32 medians over 15 runs, including H2D, for bench2_geom at 1600 × 1000 with roughly 100,000 elements.
+The baseline uses `f32`, `ReleaseFast`, 1600 × 1000, one sample per pixel, a warmup and 15 timed runs. Suite 1 is `bench1_fullraster` with one or two large elements. Suite 2 is `bench2_geom` with about 100,000 elements. Direct and LUT both denote u8 greyscale Catmull–Rom. The saved CPU rows are `tri3`, and the paper-mode drivers [skip tri3opt](../src/bench_geom.zig#L163). Keep a separate CPU `tri3opt` comparison if that becomes the competitive target.
 
-| Element | GPU end to end (ms) | Speedup over CPU 8T |
-|---|---:|---:|
-| tri3 | 7.861 | 1.35× |
-| quad4 | 9.592 | 1.50× |
-| tri6 | 20.082 | 1.18× |
-| quad8 | 21.292 | 1.06× |
-| quad9 | 21.604 | 1.07× |
+Median times in milliseconds from `out/perf_opt_t2_f32/gpu_bench*` and `../riley-raster/out/gpu_compare/bench*_f32_8t`. Target = CPU / 3. Required factor = current GPU / target. The logged geometric means are 1.75× for fullraster, 1.22× for geom and 1.60× overall. Removing all H2D in the log's accounting raises the combined figure to 1.76×. That subtraction is a diagnostic, not a measured steady-state render.
 
-The three higher-order timings cluster together. These totals alone cannot distinguish geometry construction, memory latency, solver arithmetic and divergence. Capture a current f64 baseline first. The roadmap's original f64 numbers predate the Tier 2 changes. Keep precision, device, compiler, workload and transfer accounting fixed within each comparison.
+| Suite | Case | GPU | CPU 8T | Target | Required factor |
+|---|---|---:|---:|---:|---:|
+| 1 | tri3 nodal | 1.846 | 4.182 | 1.394 | 1.32× |
+| 1 | tri3 direct | 4.069 | 5.819 | 1.940 | 2.10× |
+| 1 | tri3 LUT | 3.854 | 6.523 | 2.174 | 1.77× |
+| 1 | tri6 nodal | 4.104 | 5.516 | 1.839 | 2.23× |
+| 1 | tri6 direct | 5.814 | 7.286 | 2.429 | 2.39× |
+| 1 | tri6 LUT | 5.625 | 8.920 | 2.973 | 1.89× |
+| 1 | quad4 nodal | 2.579 | 6.107 | 2.036 | 1.27× |
+| 1 | quad4 direct | 4.317 | 7.950 | 2.650 | 1.63× |
+| 1 | quad4 LUT | 4.131 | 9.544 | 3.181 | 1.30× |
+| 1 | quad8 nodal | 4.255 | 7.713 | 2.571 | 1.66× |
+| 1 | quad8 direct | 5.960 | 9.582 | 3.194 | 1.87× |
+| 1 | quad8 LUT | 5.791 | 10.834 | 3.611 | 1.60× |
+| 1 | quad9 nodal | 3.698 | 7.077 | 2.359 | 1.57× |
+| 1 | quad9 direct | 5.738 | 9.085 | 3.028 | 1.89× |
+| 1 | quad9 LUT | 5.505 | 10.480 | 3.493 | 1.58× |
+| 2 | tri3 nodal | 7.861 | 10.597 | 3.532 | 2.23× |
+| 2 | tri6 nodal | 20.082 | 23.707 | 7.902 | 2.54× |
+| 2 | quad4 nodal | 9.592 | 14.405 | 4.802 | 2.00× |
+| 2 | quad8 nodal | 21.292 | 22.594 | 7.531 | 2.83× |
+| 2 | quad9 nodal | 21.604 | 23.202 | 7.734 | 2.79× |
 
-Tier 2 already split the fast kernels, removed observed f32 fast-path scratch spills, moved the scan onto the GPU, bypassed binning for small scenes and selected 8 × 8 tiles for the default no-PSF path. Binning alone took about 0.13 ms in the reported dense experiment. Further binning work should primarily reduce downstream raster time. The tri3 precomputation crossover is a useful precedent for testing separate strategies at low and high element reuse.
+### Where the time goes
 
-## 2. Measurement plan
+| Suite | Case | Setup H2D | Frame upload | Geom | Bin | Raster | D2H | Other |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | tri3 nodal | 0.076 | 0.004 | 0.050 | 0.023 | 0.632 | 0.294 | 0.768 |
+| 1 | tri3 direct | 0.072 | 0.489 | 0.051 | 0.023 | 2.355 | 0.287 | 0.792 |
+| 1 | tri3 LUT | 0.072 | 0.507 | 0.051 | 0.023 | 2.065 | 0.288 | 0.848 |
+| 1 | tri6 nodal | 0.073 | 0.004 | 0.065 | 0.023 | 2.899 | 0.292 | 0.749 |
+| 1 | tri6 direct | 0.073 | 0.500 | 0.066 | 0.022 | 4.064 | 0.287 | 0.802 |
+| 1 | tri6 LUT | 0.072 | 0.492 | 0.066 | 0.022 | 3.879 | 0.287 | 0.805 |
+| 1 | quad4 nodal | 0.073 | 0.003 | 0.055 | 0.023 | 1.374 | 0.292 | 0.759 |
+| 1 | quad4 direct | 0.073 | 0.493 | 0.056 | 0.023 | 2.564 | 0.287 | 0.820 |
+| 1 | quad4 LUT | 0.073 | 0.484 | 0.056 | 0.023 | 2.408 | 0.287 | 0.801 |
+| 1 | quad8 nodal | 0.073 | 0.003 | 0.070 | 0.023 | 3.047 | 0.290 | 0.750 |
+| 1 | quad8 direct | 0.072 | 0.548 | 0.070 | 0.023 | 4.194 | 0.287 | 0.766 |
+| 1 | quad8 LUT | 0.073 | 0.493 | 0.070 | 0.023 | 4.048 | 0.287 | 0.797 |
+| 1 | quad9 nodal | 0.073 | 0.003 | 0.069 | 0.023 | 2.493 | 0.291 | 0.747 |
+| 1 | quad9 direct | 0.073 | 0.498 | 0.069 | 0.023 | 3.984 | 0.287 | 0.805 |
+| 1 | quad9 LUT | 0.074 | 0.484 | 0.069 | 0.023 | 3.773 | 0.287 | 0.795 |
+| 2 | tri3 nodal | 0.255 | 0.022 | 0.451 | 0.192 | 2.916 | 1.827 | 2.198 |
+| 2 | tri6 nodal | 2.031 | 0.564 | 1.861 | 0.187 | 12.463 | 0.295 | 2.681 |
+| 2 | quad4 nodal | 0.286 | 0.425 | 0.855 | 0.187 | 5.352 | 0.294 | 2.192 |
+| 2 | quad8 nodal | 2.298 | 0.670 | 1.877 | 0.183 | 13.241 | 0.293 | 2.730 |
+| 2 | quad9 nodal | 2.269 | 0.669 | 1.881 | 0.183 | 13.332 | 0.293 | 2.976 |
 
-Build optional diagnostics separately from the timed kernels. Compile them out of production. Accumulate wave or block summaries and reduce them after the launch. Avoid global atomics per sample. Check that the diagnostic path produces the same image.
+Other is E2E minus independently calculated stage medians. It includes unassigned host work and timing gaps. It cannot be attributed to any single operation. The [HIP timing code](../src/rileygpu/hip/riley_hip.hip#L1141) measures frame upload as host preparation and submission time. Setup H2D times synchronous coordinate and connectivity copies. The geometry, binning, raster and download intervals use events on the benchmark path. Measure before interpreting these numbers as bandwidth.
 
-| Measurement | How to interpret it |
+**Raster alone cannot close the gap.** Holding other costs fixed, dense Quad9 would take 8.272 ms even with free rasterisation, above its 7.734 ms budget. Quad8 would take 8.051 ms against 7.531 ms, Tri3 4.945 ms against 3.532 ms. Dense Tri6 would have only 0.283 ms left for raster. For fullraster Tri3 nodal, just 0.632 ms of 1.846 ms is raster. Host costs matter in both suites.
+
+**Investigate the dense Tri3 download.** Its 6.4 MB output takes 1.80–1.84 ms across all 15 Tier 2 runs. The other dense cases take about 0.29 ms. The discrepancy recurs from Tier 0 through both Tier 3 experiments. Recovering the difference would bring Tri3 to about 6.33 ms. There is no established cause yet.
+
+**Separate kernel results from host variability.** During the LDS experiment dense Quad9 E2E fell from 21.604 to 19.713 ms, but setup H2D fell from 2.269 to 0.609 ms and raster only from 13.332 to 13.042 ms. Dense Tri3 raster fell from 2.916 to 2.541 ms, a stronger reason to investigate cooperative loading.
+
+## What to retain and retest
+
+| Prior change | Evidence and next decision |
 |---|---|
-| References per tile, mean, p95, maximum and empty fraction | Distinguish typical traversal cost from a few expensive tiles |
-| Candidate visits per sample, AABB survivors, hull survivors and solver calls | Identify where rejection saves expensive work |
-| Active lanes at solver entry and each iteration | Separate sparse initial coverage from divergence during convergence |
-| Iterations per solve and maximum per participating wave | Identify whether better seeds or exceptional work queues could help |
-| Successful hits per sample and depth replacements | Bound the opportunity for early depth rejection |
-| Fraction of tiles touching uncertain elements | Estimate the cost of frame-wide fallback |
-| VGPRs, SGPRs, scratch, LDS and achieved occupancy by kernel | Detect resource limits and compiler regressions |
-| Cache hits, bytes transferred and memory throughput where available | Test whether staging or layout changes reduce actual traffic |
+| Native u8/u16 textures, contiguous UVs and direct output | Retain. Removed host conversion and redundant copies. Check for leftover allocations. |
+| Specialised raster and bounds kernels | Retain the existing split. Tier 2 reports zero private scratch on ten fast kernels and 39–97 VGPRs in f32. Measure actual occupancy again after each major rewrite. |
+| GPU scan and small-list binning bypass | Retain. Dense binning now costs around 0.18–0.19 ms. Further scan tuning has a small ceiling. |
+| Tri3 edge precalculation | Prior A/B found 0.646 vs 0.768 ms raster on large triangles and 10.57 vs 9.84 ms E2E on dense meshes. Preserve the existing crossover while testing general data reuse. |
+| 8 × 8 tiles | Best dense result in the earlier sweep. The recorded 16 × 16 configuration is remapped to 8 × 8 in [HIP](../src/rileygpu/hip/riley_hip.hip#L703). Report actual launch dimensions. |
+| Blanket LDS staging of 32 elements | Leave reverted. Fullraster raster throughput fell to 0.848× and dense raster reached 1.047×. Test smaller cooperative units only with evidence of repeated loads. |
+| Three projected-coordinate planes | Leave reverted. Raster ratios were 0.969× and 0.959×. Indexed gathers generally consume xyz together. |
+| Mapped output | Earlier configuration failed. Ordinary D2H is already about 0.29 ms in most cases. Distinguish mapping from pinned DMA. |
+| Launch bounds and compiler level | Recheck independently. The earlier generic raster kernel regressed from 40–42 to 62–68 ms under a higher register allowance. Current kernels are different. |
+| Camera symbol, compact hull, LUT memory, hot/cold bounds | Reverse each independently on today's baseline. Smaller storage can increase arithmetic, address streams or submission overhead. |
+| Async transfers, pinned flags, optimistic retries, persistent host arrays | Check allocation, waiting and retry counts. An async API call by itself does not establish overlap. |
 
-For wave utilisation, sum participating lane counts over dynamic solver steps and divide by the sum of wave widths over those steps. Also report total steps and total solved samples. Higher utilisation can coincide with more work. Record disabled hull tests separately from successful hull tests.
+## Experiments
 
-Retain all 15 bench1_fullraster and five bench2_geom cases. Add controlled sweeps as needed.
+### Measurement and attribution
 
-- Vary element count at fixed resolution, then vary resolution at fixed element count.
-- Compare identical meshes in spatial and shuffled storage order with logical IDs preserved.
-- Compare affine and curved mappings, single and overlapping layers, and sparse versus widespread uncertain elements.
-- Sweep sub_sample through 1, 2 and 4. Separate cold setup, first frame and steady-state resident frames.
-- Use identical inputs, launch settings except the parameter under test, precision and compiler flags. Alternate baseline and candidate runs to limit laptop thermal bias. Record warmups, repetitions, median and spread. Repeat small gains in independent runs.
-- Report setup H2D, frame H2D, geometry, binning, raster, PSF, D2H and wall time. Record peak memory and output error. Use GPU events for stage timings and host elapsed time for end to end. Overlapped stage totals need not sum to wall time.
+1. **Count useful work.** In a diagnostic build count tile references, candidates per pixel, AABB and hull passes, Newton calls, iteration and failure histograms, accepted samples, winner changes and texture border frequency. Record active lanes at solver entry, each iteration and shading. Compare mean iterations with the wave maximum. Aggregate within waves or blocks and keep counters out of timing builds.
 
-## 3. Dense meshes
+2. **Inspect generated AMD ISA.** Record VGPRs, SGPRs, scratch, LDS, occupancy limits, scalar and vector loads, execution-mask changes, divisions and instruction footprint per kernel. Check whether LLVM already hoists dtype dispatch, clamps or uniform gathers. Zero scratch is useful evidence but insufficient to establish throughput. See [AMD on occupancy](https://gpuopen.com/learn/occupancy-explained/) and [register pressure](https://gpuopen.com/learn/amd-lab-notes/amd-lab-notes-register-pressure-readme/).
 
-### 3.1 Filter candidates below tile granularity
+3. **Use genuinely paired measurements.** Build A and B separately, warm both, then randomise AB or BA within 15 paired blocks. Match workload and power mode, record clocks and temperature where possible, and repeat promising changes in a second session. Report raw paired differences, median percentage change, uncertainty and Wilcoxon signed-rank results for E2E and the affected stage. Use Holm correction for simultaneous case claims. Pairing unrelated saved runs by file number cannot remove thermal drift.
 
-In [the fast candidate loop](../src/rileygpu/hip/rasterengine_hip.hpp#L480), each pixel walks its tile list. AABB and optional hull tests precede projected node gathers. With full coverage and no overlap, 1.6 million pixels over 100,000 elements imply a nominal 16 pixels per element. An 8 × 8 tile contains 64 pixels. Actual coverage depends on element shape, alignment and overlap.
+4. **Complete timing coverage.** Log scene setup, allocations, preparation, submission, waits, event creation, scatter overflow, multiroot retry and output handling separately. Verify that the reported E2E boundary matches the CPU comparison and record an outer wall clock including teardown. [Scene creation](../src/rileygpu/zig/rileygpu.zig#L507) defers destruction beyond the internal render timestamp. Preserve the original metric alongside any extra timing.
 
-Keep 8 × 8 binning initially. During scatter, compute four conservative overlap bits for the four 4 × 4 quadrants. Test a layout where each wave processes an 8 × 4 strip and another where lanes map to two 4 × 4 quadrants. Skip references whose mask misses the entire group. Compare against compact per-subtile lists if many references still reach the loop. Preserve reference order within each filtered list.
+### Host work and transfers
 
-For single sampling, also compare a 64-bit per-reference pixel mask computed from the existing AABB predicate. This costs eight extra bytes per reference. For multiple samples, reject only when every sample is outside. Preserve inclusive endpoints, partial edge tiles and the existing sample coordinates. Avoid assuming a fixed native wave width.
+5. **Avoid unused frame scratch.** [The Zig renderer](../src/rileygpu/zig/rileygpu.zig#L561) requests a full frame when overlap is off, even if a contiguous output receives D2H directly. Allocate fallback storage only when needed. This saves a 6.4 MB request in these runs. Check committed pages and elapsed time before claiming a bandwidth saving.
 
-A ballot after the existing predicate may duplicate compiler-generated control flow. Inspect generated instructions and measure dynamic candidate iterations, lane counts and total scatter plus raster time. Drop the mask if its construction and bandwidth outweigh saved traversal.
+6. **Consolidate device allocations.** [Scene creation](../src/rileygpu/hip/riley_hip.hip#L625) separately allocates reference and projected coordinates, connectivity and two bounds arrays. Plan checked, aligned offsets for immutable scene data and a separate reusable frame workspace for projected data, hulls, tile lists and output. Keep growth and exceptional allocations explicit. Measure allocation count, peak bytes, first render and repeated renders, including release costs.
 
-### 3.2 Compact single-mesh references
+7. **Isolate destination memory behaviour.** Rotate case order, alternate fresh and reused destinations, compare touched and untouched pages, measure a standalone copy and test the same destination across meshes. Count page faults where possible. Include any deliberate page preparation in production timings. Resolve the dense Tri3 anomaly before redesigning output storage.
 
-[TileElemRef](../src/rileygpu/hip/elemtilebinning_hip.hpp#L15) stores two 32-bit indices. The single-mesh fast path reads only elem_idx. Compare a four-byte index stream with the existing eight-byte records and an eight-byte index-plus-mask variant. Keep generic mixed-mesh references intact. Match allocation sizes, scatter writers, capacity checks, retry paths and raster readers. Exercise overflow retry and empty tiles. Halving record size does not imply halving measured memory traffic.
+8. **Compare pinned DMA and registration.** Test pinned input and output independently, then registration of suitable existing allocations and reusable staging. Account for registration, staging copies and unregistration. Compare cold and repeated calls on shared memory and discrete VRAM. Reject a change that only moves work outside the timer.
 
-### 3.3 Improve locality and test staging
+9. **Eliminate repeated host passes.** Time validation, descriptor preparation, connectivity and field packing, camera preparation, contiguous conversion and allocator calls. Pass already validated contiguous slices through with correct lifetimes. Fuse required conversions where possible. Preserve early boundary errors. Count bytes read and written per node before and after.
 
-The gather chain runs from reference to connectivity to projected coordinates. Compare original order, Morton ordering by reference-space centroid and the same ordering with node renumbering. For static views, test projected-space ordering. Apply consistent permutations to coordinates, fields, UVs and connectivity. Retain original IDs for depth ties and preserve candidate order where tolerance comparisons depend on it. Charge sorting and remapping to setup and report break-even frame count.
+10. **Reduce transfer submissions.** Group compatible static uploads when the source is already contiguous, reuse immutable data for its valid lifetime and avoid restaging unchanged inputs. Prove invalidation for in-place updates, deformation, changed fields and textures. Include CPU packing costs. Never assume pointer identity proves immutable content.
 
-Test separate layouts for geometry and raster. Adjacent geometry threads may benefit from SoA while raster lanes often read the same element. Compare existing interleaved coordinates, separate component arrays, small blocked arrays and contiguous per-element coordinates. The last duplicates shared nodes and adds geometry writes. Measure those costs.
+11. **Shrink camera arguments.** Compare the current roughly 1.1 KB constant symbol against compact by-value arguments and a small read-only device record. Separate fields needed by geometry from raster fields. Measure symbol update time, scalar loads and concurrency correctness with multiple cameras.
 
-Revisit the roadmap's LDS proposal using the current 64-thread default tile. The original estimate assumed 256 threads. Uniform reads can already benefit from caching. Compare direct reads, staging only bounds, staging coordinates only for surviving candidates and full cooperative batches. Sweep small batch sizes against actual list lengths. Ensure all threads reach block barriers, including lanes outside the image. Track barriers, LDS use, occupancy and bytes read.
+### Raster scheduling and candidate work
 
-## 4. Higher-order inverse mapping
+12. **Separate logical tiles from execution groups.** Compare 4 × 4 tiles packed two per wave32, 8 × 4, 4 × 8, 8 × 8 and 16 × 4 with equal output ownership. The dense average is about 16 image pixels per element. Smaller tiles reduce false candidates but increase bin references. Record both effects and test partial image edges. Parameterise wave width.
 
-### 4.1 Recompute winning weights
+13. **Reject disjoint tiles conservatively.** During binning bound signed edge values across the tile's complete sample domain. Reject only when the whole domain is provably outside. For curved or distorted projections use certified enclosing bounds or retain the reference. Count eliminated candidates against extra binning cost. See [Laine and Karras](https://research.nvidia.com/publication/2011-08_high-performance-software-rasterization-gpus) and [Kenzel et al.](https://www.tugraz.at/fileadmin/user_upload/Institute/ICG/Images/team_steinberger/Pipelines/SIGGRAPH-2018_cuRE-authorversion.opt.pdf).
 
-[The fast kernel](../src/rileygpu/hip/rasterengine_hip.hpp#L472) carries candidate and winning weights across candidate processing. Two nine-element double arrays represent 144 bytes of logical values per thread. Actual allocation depends on compiler optimisation.
+14. **Encode conservative coverage masks.** One 64-bit mask can describe candidate pixels in an 8 × 8 tile. Reject a pixel only when no subsample can contribute. Use masks before connectivity gathers and retain exact sample evaluation for admitted candidates. Compare the added reference bytes and mask construction with saved hull tests and solves.
 
-Keep hit status, winning element, inverse depth and parametric coordinates. Evaluate weights once after traversal for shaders that need them. Skip reconstruction for direct parametric texture coordinates. Check that every accepted solver exit returns coordinates corresponding to the original weights, including stagnation exits. Preserve the original shape evaluation and shading accumulation order. Compare generated register counts, scratch, occupancy and time for nodal and texture kernels separately. Zero spills still leaves room to shorten register lifetimes.
+15. **Schedule work by element–tile intersection.** The [current pixel loop](../src/rileygpu/hip/rasterengine_hip.hpp#L480) makes each lane traverse a candidate list. Prototype assigning a subgroup to an intersection and distributing samples over its active footprint. Load geometry cooperatively. Keep the tile as the output owner and resolve candidates in the required order. Compare lane utilisation, scratch traffic and synchronisation. A floating-point atomic maximum cannot reproduce the depth tolerance and element-index tie rule.
 
-### 4.2 Evaluate homogeneous mappings in polynomial form
+16. **Test smaller cooperative batches.** Compare four and eight references at a time with the reverted 32-element approach. Stage bounds and indices separately from full geometry. Measure barrier stalls, LDS occupancy, inactive lanes and repeated gathers. Require evidence that large projected elements remain efficient.
 
-[The Newton loop](../src/rileygpu/hip/geometrykernels_hip.hpp#L189) constructs target-dependent nodal terms, evaluates shape values and derivatives, then accumulates two residuals, four Jacobian entries and interpolated depth. For quad9 this is 63 source-level accumulated FMAs per iteration before shape evaluation and the Newton update.
+17. **Exploit wave-uniform reads.** Check whether the compiler already scalarises element indices and connectivity. Compare explicitly uniform descriptors, cooperative lanes and shuffle broadcasts without block barriers. Handle partial waves and divergent membership correctly. Retain a portable variant if the generated code is equivalent.
 
-Prototype tri6 first. Each homogeneous component X, Y or W has the quadratic form
+18. **Pack geometry during bounds construction.** Replace the dependent element → connectivity → node chain with contiguous element-local records emitted while nodes are already live. Compare projected xyz records against polynomial coefficients and separately measure the cost of duplicating shared vertices. Retain the AoS baseline. Track total bytes, cache misses and geometry plus raster time.
 
-    P = a0 + a1 ξ + a2 η + a3 ξ² + a4 ξη + a5 η²
-    Pξ = a1 + 2 a3 ξ + a4 η
-    Pη = a2 + a4 ξ + 2 a5 η
+19. **Shorten winner state.** Carry the winning element, depth and reference coordinates through the candidate loop. Recompute shape weights once for the winning shader. Quad9 currently has source-level arrays for nine candidate and nine winning weights. Inspect actual register allocation and compare the recomputation cost with occupancy gains.
 
-Derive coefficients from the exact nodal basis and ordering. With pixel targets measured relative to the existing camera offsets, preserve the residual signs
+### Higher-order inverse mapping
 
-    Rx = target_x W − X
-    Ry = target_y W − Y
+The [Newton solver](../src/rileygpu/hip/geometrykernels_hip.hpp#L139) already precomputes target-dependent nodal terms. Each iteration still evaluates weights, two derivative arrays, two residuals, homogeneous depth and four Jacobian components. Quad9 has 63 explicit FMA accumulations per iteration before basis arithmetic and step logic. Measure the number of waves paying this cost. [Mittal et al.](https://arxiv.org/abs/2501.12349) and [MFEM's point location documentation](https://mfem.org/howto/findpts/) provide related GPU high-order inverse mapping work. Riley also needs projective depth, exact coverage and visibility.
 
-Apply the same linear combinations to the derivatives. Compare factorised evaluation with the existing nodal formulation. Test coefficients constructed after gathering nodes and coefficients precomputed during geometry processing. Measure extra geometry writes, coefficient loads, per-iteration instructions, register use and iteration counts. Large elements amortise setup over many samples. Dense meshes may favour recomputation.
+20. **Measure the existing hull seed.** [The default](../src/rileygpu/zig/rasterconfig.zig#L84) is the centroid. With identical hull checks compare centroid and hull-derived reference coordinates. Separately compare pre-Newton hull rejection against binning-only checks. Track failures, accepted roots, per-wave iterations and total time. Validate seed changes against strongly curved and near-boundary inputs. Preserve certified multiroot handling.
 
-Extend to quad8 and quad9 only after tri6 shows a benefit. Preserve the distinct polynomial spaces of the two families. Validate values and derivatives against the nodal basis at nodes, edges and interior points. Floating-point reassociation can change residuals near convergence. Retain determinant, progress, step, domain, depth and root-selection checks. Compare accepted roots and coverage as well as image error.
+21. **Precompute the first centroid evaluation.** At the fixed reference centroid, compute homogeneous position and both partial derivatives once per element. For a target (u,v) in the solver's coordinate convention, form the residual and Jacobian from nine scalars.
 
-### 4.3 Predict a better initial seed
+    ```text
+    F = (u W − X, v W − Y)
+    J = [ u Wξ − Xξ    u Wη − Xη ]
+        [ v Wξ − Yξ    v Wη − Yη ]
+    ```
 
-Compare the existing centre and hull seeds with a first-order inverse around the reference centre q0. For projected screen mapping p and its screen-space Jacobian J, use
+    This removes repeated basis and derivative dot products for the first evaluation even on fully curved geometry. Preserve initial residual acceptance, determinant guards, step limiting and iteration accounting. Check cancellation from changing the order of operations. Measure additional coefficient traffic, especially for small elements.
 
-    q_seed = q0 + inverse(J(q0)) (pixel − p(q0))
+22. **Test a local inverse-Jacobian predictor.** Estimate reference coordinates from the projected centroid and its inverse differential, using reference centre plus inverse Jacobian times pixel displacement. Refine with the complete curved projective equations. Guard ill-conditioned estimates, retain the original route when unsafe and verify root identity. Compare against items 20 and 21 individually. Their benefits overlap.
 
-Compute the centre and inverse once per element. Use the derivative of the perspective-divided mapping and consistent pixel offsets. Restrict the trial to certified single-root mappings. Retain the original seed for singular or unsuitable estimates and retry the original path on failure. Include coefficient traffic and retries in timing. Check iteration tails, edge pixels and strongly curved elements. A lower average iteration count alone is insufficient.
+23. **Evaluate full-order residual polynomials.** Transform the homogeneous X, Y and W geometry into coefficients during element preparation. Tri6 spans 1, ξ, η, ξ², ξη and η². Quad8 adds ξ²η and ξη² and Quad9 adds ξ²η². Preserve all terms. Combine coefficients into the two target-dependent residual polynomials and evaluate values and analytic partials with shared Horner intermediates.
 
-### 4.4 Analytic quad4 candidate
+    ```text
+    P  = a + bξ + cη + dξ² + eξη + fη²
+    Pξ = b + 2dξ + eη
+    Pη = c + eξ + 2fη
+    ```
 
-For a fixed pixel, each homogeneous residual is bilinear in ξ and η. Write them as A(ξ) + B(ξ)η and C(ξ) + D(ξ)η. Elimination gives A D − B C = 0, at most quadratic in ξ. Recover η using the better-conditioned denominator. Handle the affine limit and cancellation explicitly.
+    Keep interpolated W for convergence and depth. Evaluate original nodal weights for the winning shader. Compare element-local centring, coefficient storage and register counts. Test conditioning at large offsets and near singularities. This works on curved elements without assumptions about nodal positions.
 
-Validate candidates with the original residual, domain and depth tests. Fall back to the existing solver for degenerate elimination, ambiguous roots or poor conditioning. Start with certified single-root quad4. Test nearly affine, foreshortened, edge-on and curved projected cases. Compare divergence and time against both baseline and improved seeds.
+24. **Factor tensor-product basis evaluation.** For tensor-product bases, contract along ξ, then η. Reuse row values and derivative terms across residual, depth and both derivatives. For Quad9 the expression is P = Σⱼ Lⱼ(η) Σᵢ Lᵢ(ξ) Pᵢⱼ. Preserve Riley node ordering. Compare with the full polynomial form. At degree two, fewer temporaries may matter more than arithmetic count.
 
-## 5. Full-frame and texture paths
+25. **Evaluate residual before derivatives.** Compute weights, residual and W, then perform the existing strict convergence check. Where permitted, compute the Jacobian only for lanes requiring another step or relaxed acceptance. A final successful Quad9 evaluation could avoid 36 Jacobian FMAs plus basis derivatives. Preserve robust-mode finite derivative checks. If one remaining lane keeps every wave executing the derivative block, the saving may be small.
 
-### 5.1 Specialise common launches selectively
+26. **Centre homogeneous arithmetic locally.** Evaluate X′ = X − cₓW and u′ = u − cₓ, with analogous y terms. The real residual is unchanged. Test whether smaller intermediate values improve coefficient conditioning without extra work per iteration. Check subtraction error, principal-point offsets and projective signs.
 
-The small-scene bypass removes binning but retains general winner selection. For exactly one active certified single-root element, pass its actual ID directly, test coverage, solve, shade and store. Eliminate traversal, competing depth state and repeated connectivity lookup. Keep background and invalid-depth handling. Test a two-candidate triangle variant separately with original tie rules.
+27. **Reduce hull fan divergence.** [The current hull test](../src/rileygpu/hip/hulladaptive_hip.hpp#L244) searches a fan and lanes may exit on different triangles. For certified convex hulls compare incremental rejection, unrolled edge extrema and branchless signed half-space tests. Where the fan is needed for a seed, measure the combined cost. Preserve invalid-hull behaviour, winding, tolerance scaling and conservative inclusion. Measure precomputed edge bandwidth against rebuilding from compact vertices.
 
-Independently specialise sub_sample = 1 to remove runtime loops, accumulation and averaging. Preserve the half-pixel centre. Compare each change alone before combining them. Track build time and binary size. Limit instantiations to configurations with repeatable gains.
+28. **Compact unfinished Newton work.** If histograms show long divergent tails, compare a short initial pass followed by a continuation queue containing only unfinished samples. Preserve previous iterates, checkpoints, remaining iteration allowance and depth ownership. Include queue creation, launch and state traffic. Reject if the extra pass outweighs avoided idle lanes.
 
-### 5.2 Split interior and boundary texture sampling
+29. **Share spatial predictors.** A local reference anchor and inverse differential can predict initial coordinates for neighbouring samples on the same patch. Test an anchor per element–tile intersection with independent refinement and safe recovery. Count anchor work, failed predictions and divergent tails. [GPU NURBS ray casting](https://www.uni-weimar.de/fileadmin/user/fak/medien/professuren/Virtual_Reality/documents/publications/Ray_Casting_of_Trimmed_NURBS_Surfaces_on_the_GPU.pdf) provides related context for initialising iterative intersection. Never accept a predictor without solving to the original criterion.
 
-[The convolution loop](../src/rileygpu/hip/textureops_hip.hpp#L318) calls the clamped fetch helper for each tap. Check the complete footprint once. For interior samples compute row bases once and use contiguous direct loads. Keep the existing clamped path near boundaries and for textures smaller than the footprint. Inspect ISA first for clamp operations the compiler already hoists.
+### Higher-order texture reconstruction
 
-Test launch-time specialisation for native u8, single-channel, four-tap Catmull–Rom. Compare direct weights and LUT interpolation separately. Try packed row reads only where alignment and row bounds permit. Preserve coefficient normalisation, tap order, scaling and numeric conversion. Test corners, fractional UVs, odd row lengths and tiny textures. Compare hardware texture objects with point fetches before considering any hardware interpolation that changes arithmetic.
+[The convolution](../src/rileygpu/hip/textureops_hip.hpp#L316) is already separable. Fullraster Tri3 spends 0.632 ms rasterising nodal data, 2.355 ms with direct Catmull–Rom and 2.065 ms with LUT interpolation. The 1.723 and 1.433 ms increments include UV mapping and kernel resource differences. They are not isolated filter costs.
 
-## 6. Exceptional work and depth
+30. **Move invariant selection out of the stencil.** Resolve storage type and sampling configuration once per operation. Keep the same shared four- and six-tap algorithms for every mesh and shader. Check the ISA first. The [fast texture call](../src/rileygpu/hip/rasterengine_hip.hpp#L654) already supplies one channel as a literal. Avoid a separate kernel for every combination of mesh, format and filter.
 
-- **Tile-local fallback.** [Optimistic dispatch](../src/rileygpu/hip/riley_hip.hip#L818) remembers multiroot encounters. Flag tiles touching uncertain elements during binning. Give normal tiles to the fast kernel and exceptional tiles to the certified general kernel. Each exceptional tile must process all its candidates. Keep one writer per tile and compare classification overhead against the current frame-wide strategy. Account separately for any remaining geometry fallback.
-- **Long Newton tails.** Only if iteration histograms justify it, run a short unchanged prefix and compact unresolved work for continuation. Preserve progress checkpoints, previous iterates, candidate position and winning state. Include queue storage, launch cost and any extra reads. Reject the approach if continuation traffic dominates.
-- **Early depth rejection.** First count overlapping hits. Nodal extrema alone can be unsafe for higher-order mappings because basis weights may be negative. Investigate a conservative lower bound on positive W using Bernstein coefficients over the applicable domain, including accepted boundary tolerances and rounding margins. Only invert a proven positive lower bound. Disable rejection when the bound is inconclusive. Preserve the existing strict depth comparison and tie behaviour. Verify against unculled traversal on overlapping curved elements.
+31. **Construct all polynomial weights together.** For Catmull–Rom at fractional coordinate f in [0,1), share powers or Horner terms across the four weights.
 
-## 7. Multi-frame and optical workloads
+    ```text
+    w0 = −0.5f + f² − 0.5f³
+    w1 = 1 − 2.5f² + 1.5f³
+    w2 = 0.5f + 2f² − 1.5f³
+    w3 = −0.5f² + 0.5f³
+    ```
 
-Keep these experiments behind the current fullraster and geom focus.
+    Apply the same derivation to Mitchell–Netravali and B-splines using the existing parameters. Retain normalisation. Mathematical partition of unity does not guarantee a floating-point sum of one. Check direct and LUT methods independently.
 
-1. Cache visibility for fixed geometry and camera when only fields or textures change. Store hit state, logical element ID and parametric coordinates per sample, plus mesh identity where needed. Invalidate on changes to geometry, camera, distortion, sample pattern, visibility or solver settings. Measure memory at full subsample resolution and break-even frame count. Deforming sequences generally require fresh visibility.
-2. Reuse [PSF allocations](../src/rileygpu/hip/riley_hip.hip#L1587) with capacity-managed buffers and persistent coefficients. Test cooperative halo loads. Inspect existing combined convolution and integration kernels before extending fusion. Preserve subsample distortion, optical filtering and pixel integration order.
-3. For long sequences, overlap independent transfers, computation and output with bounded reusable buffers and explicit events. Preserve frame order and prevent reuse before completion. Measure first-frame latency, steady-state throughput and peak memory separately. Include pageable versus pinned transfer costs where relevant.
+32. **Construct row and column addresses once.** Clamp four or six row and column indices once per footprint, outside channels and convolution loops. Compare with one footprint bounds test followed by direct loads for fully interior samples. Preserve independent clamp semantics on borders and small textures. Test rotated UVs, arbitrary scale and samples exactly on edges.
 
-## 8. Decision sequence and validation
+33. **Pack adjacent exact texels.** Compare four packed row loads for a 4 × 4 u8 footprint with scalar loads. Test compiler vectorisation, safe unaligned access, aligned word extraction and u16 pairs. Avoid out-of-range reads even on the last row. Preserve conversion and accumulation order. Measure unpack instructions and transactions because coalescing can already eliminate some traffic.
 
-| Pass | First experiments | Decision criterion |
-|---|---|---|
-| A | Baseline, counters, winning weights, compact references, texture interior, single sampling | Establish cost distribution and keep inexpensive measured wins |
-| B | Subtile filtering, ordering, layout and LDS variants | Reduce total geometry plus binning plus raster time |
-| C | Affine seeds, tri6 polynomials, remaining families, analytic quad4, single-element path | Improve solver throughput while preserving coverage and accepted roots |
-| D | Exceptional tiles, PSF reuse, visibility cache and frame overlap | Demonstrate a gain on relevant complex scenes or sequences |
+34. **Narrow verified offsets.** Validate maximum byte offsets including stride, channels and element size. Use 32-bit arithmetic within proven bounds and wide arithmetic otherwise. Inspect generated addresses and register usage. Keep all host size calculations checked.
 
-Avoid model-name branches. Use a small set of variants justified by workload properties such as element reuse, sample count and candidate density. Test on integrated and discrete hardware before claiming portability of a gain. Report unavailable devices explicitly. Repeat the winning combinations because independent improvements may compete for the same registers or bandwidth.
+35. **Compare point-sampled HIP images.** Retain exact integer reads and perform higher-order filtering in software. Compare pitch-based and array-backed objects where supported. Verify channel type, texel centres, unnormalised addressing and edge clamp. Charge array preparation and object lifetime to the same E2E workload.
 
-Stage 1 uses default f64 and the repository checks below.
+36. **Evaluate exact gathers.** Where supported, test four 2 × 2 gathers for a cubic footprint. Verify component order, integer precision, coordinate convention and borders against scalar reads. Measure instruction count and throughput against packed buffers. Keep a portable fallback.
 
-    zig fmt --check . && zig build test-verif-basic
+37. **Store LUT entries as weight vectors.** The current symmetric table needs several independently addressed values per axis. Test adjacent vectors of complete weights with the existing interpolation convention. A 1024 × 4 float table occupies 16 KiB per filter before padding. Compare constant with read-only global storage under coherent and scattered UV access. Preserve existing sampling positions and endpoints.
 
-Use independent analytic cases for affine mappings, known polynomial fields and visibility ties. Exercise partial tiles, singular mappings, overlapping curved elements and texture edges. Check coverage, winning IDs, depth, parametric coordinates and final images. Retain existing tolerances and the 1e-4 px DIC UQ contract. Image agreement alone does not establish displacement accuracy.
+38. **Compare arithmetic and LUT access after optimisation.** Repeat direct and LUT timings for the same filter families. Direct polynomial evaluation may become competitive after removing generic branches. Lanczos may still benefit strongly from lookup. Keep the caller's chosen numerical method intact.
 
-Full CPU parity, demo comparisons and f32 verification belong to explicitly authorised Stage 2. Keep mixed precision deferred. Record exact commands, hardware, compiler, revision, inputs, timings, error metrics and untested paths for each experiment. Drop neutral or slower variants and retain the simplest implementation that meets the numerical and performance targets.
+39. **Test neighbourhood reuse.** Measure unique source texels per wave, then compare shuffle exchange or small shared patches with halo loads against cache-backed reads. Use arbitrary curved and rotated UVs, including minification and magnification. Count footprint discovery, synchronisation and conversion costs. Avoid assumptions about neighbouring pixel addresses.
+
+40. **Contract the stencil as a polynomial.** Compare generating weights and taking dot products with evaluating sample-derived cubic coefficients using Horner's rule. Measure dependency depth, registers and rounding error. Preserve the original boundary and normalisation rules.
+
+**Literature boundary.** [Sigg and Hadwiger](https://developer.nvidia.com/gpugems/gpugems2/part-iii-high-quality-rendering/chapter-20-fast-third-order-texture-filtering) combine adjacent same-sign terms using hardware linear interpolation. Cubic B-splines can use four bilinear reads in 2D. Catmull–Rom's negative outer lobes motivate [a nine-read construction](https://gist.github.com/TheRealMJP/c83b8c0f46b63f3a88a5986f4fa982b1). Hardware interpolation precision can bias subpixel results. Exclude these approximations from the implementation shortlist. Exact point reads and software reconstruction retain numerical control.
+
+### Compiler and resource use
+
+41. **Sweep launch bounds per kernel family.** Compare default bounds with 64, 128 and 256 where legal for every corresponding launch. Record actual block dimensions, VGPR allocation, occupancy and execution time. Recheck after changing basis evaluation or sampling. Never launch more threads than the compiled bound.
+
+42. **Reverse-test compiler level.** Compare `-O2` with `-O3` on the same source and floating-point settings. Inspect inlining, unrolling, code size and scratch. Exclude relaxed arithmetic flags.
+
+43. **Compare fused and separate visibility and shading.** If texture plus Newton substantially increases register pressure, emit winning IDs and reference coordinates, then shade separately. Include intermediate writes, reads and launch costs. Preserve sample-level visibility and integrate after reconstruction.
+
+44. **Control inlining and unrolling.** Independently vary nodal loop unrolling, texture loop unrolling and outlining of uncommon fallback code. Compare code size and register lifetimes with actual throughput. Recheck the general distortion and multiroot routes.
+
+## Portability and verification
+
+Keep one mathematical implementation. Tune tile shape, workgroup size, cooperative batch size, launch bounds and memory access using measured device characteristics. Start with portable defaults. Add RDNA 3, 3.5 and 4 overrides only after equivalent measurements. Avoid hardcoded CU count, mandatory mapped memory, assumed cache sizes and fixed wave width. Report first-call and repeated-frame results separately on integrated and discrete GPUs.
+
+For each change run `zig fmt --check . && zig build test-verif-basic` in default f64 during Stage 1. Benchmark the existing f32 workloads separately. Respect the Stage 2 boundary for full parity and precision studies. Do not relax stopping criteria, iteration limits, depth tolerances, root certification or the 1e−4 px DIC requirement. Maintain distortion at subsample positions before integration and preserve shape functions, node order, pixel centres, dtypes and output layout.
+
+Add analytic and invariant checks for curved and deformed patches, large coordinate offsets, shared edges, near-singular mappings, perspective, multiple roots and depth ties. For textures use impulses, constant and ramp reproduction where applicable, fractional positions, tiny images, borders and nonlinear UV maps. Include overlapping surfaces, irregular element sizes and rotated camera views as generality checks. An improvement confined to the planar benchmark is insufficient.
+
+## Illustrative engineering budgets
+
+These are allocations of the target time, not forecasts. Each stage competes for the same total budget. The first column combines initial setup H2D and residual overhead.
+
+| Stage, ms | Fullraster Tri6 direct current | Budget | Geom Quad9 current | Budget |
+|---|---:|---:|---:|---:|
+| Initial setup and other | 0.875 | 0.300 | 5.246 | 1.450 |
+| Frame upload | 0.500 | 0.300 | 0.669 | 0.350 |
+| Geometry and binning | 0.088 | 0.060 | 2.064 | 1.180 |
+| Raster and shading | 4.064 | 1.470 | 13.332 | 4.400 |
+| Download | 0.287 | 0.290 | 0.293 | 0.290 |
+| **Total** | **5.814** | **2.420** | **21.604** | **7.670** |
+
+## Top ten general-purpose optimisations
+
+Ranked by expected E2E opportunity across workloads, without an effort penalty. Reach counts indicate eligible benchmark cases, not guaranteed wins. The 16 inverse-mapping cases comprise 12 fullraster and four geom rows. All ten textured cases are fullraster. Overlapping improvements cannot be multiplied together. Test the components of each entry separately.
+
+1. **Evaluate full-order projective polynomials and their derivatives together** (23–24, 26). Replaces repeated basis and derivative accumulation inside every Newton iteration across 16 cases. The strongest opportunity on genuinely curved elements. Track time per iteration, coefficient traffic and residual accuracy.
+2. **Reduce Newton iterations with better starting coordinates** (20, 22, 29). Compare hull, local inverse and shared spatial predictors across the same 16 cases. Prioritise reducing the maximum iterations per wave. Reject any change in accepted roots or coverage.
+3. **Keep more lanes active during candidate processing** (12, 15, 17). Distribute element–tile work across subgroups with tile-owned depth resolution. The largest opportunity is the five dense cases where raster costs 2.9–13.3 ms. Verify mixed sizes and overlapping curved patches.
+4. **Consolidate scene and frame allocations and eliminate repeated host passes** (5, 6, 9). All 20 cases incur setup. Removing redundant allocation and packing can address part of the roughly 0.75–3 ms unassigned interval. Measure individual components first.
+5. **Avoid derivative work on converged samples and share the initial centroid evaluation** (21, 25). Applies across 16 inverse-mapping cases. The final residual test remains useful with any predictor. Initial centroid work overlaps with rank 2 and must be tested separately.
+6. **Reject impossible candidates before gathering geometry** (13, 14, 27). Use conservative tile bounds, coverage masks and efficient hull predicates. Count saved solves and total geometry plus raster time. Dense meshes stand to gain most.
+7. **Reduce upload and readback overhead** (7, 8, 10). All 20 cases return images. Dense high-order uploads and the anomalous Tri3 readback offer the clearest opportunities. Include preparation and registration in the result.
+8. **Reduce live raster state and tune register use** (19, 41, 44). Recompute the winner's weights once and tune bounds on the resulting kernels. Resource tuning reaches all cases and shorter winner state principally benefits the 16 inverse-mapping cases.
+9. **Reduce exact texture fetch and address work** (30, 32–36). All ten textured cases use the same footprint machinery. Compare shared row addressing, packed reads and point or gather access. Preserve exact texels and software reconstruction.
+10. **Generate complete filter weights efficiently** (31, 37–38, 40). Share polynomial terms for direct filtering and vectorise lookup for LUT filtering. Covers both sets of five texture cases and extends to other high-order filters. Compare each method against its own baseline.
