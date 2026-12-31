@@ -344,6 +344,77 @@ __device__ __forceinline__ void eval_shape_func(
     }
 }
 
+template <typename T, int N>
+__device__ __forceinline__ void eval_shape_vals(
+    const T xi,
+    const T eta,
+    T shape_vals[N]
+) {
+    if constexpr (N == 3) {
+        shape_vals[0] = static_cast<T>(1.0) - xi - eta;
+        shape_vals[1] = xi;
+        shape_vals[2] = eta;
+    } else if constexpr (N == 4) {
+        const T quarter = static_cast<T>(0.25);
+        const T one = static_cast<T>(1.0);
+        const T om_xi = one - xi;
+        const T op_xi = one + xi;
+        const T om_eta = one - eta;
+        const T op_eta = one + eta;
+        shape_vals[0] = quarter * om_xi * om_eta;
+        shape_vals[1] = quarter * op_xi * om_eta;
+        shape_vals[2] = quarter * op_xi * op_eta;
+        shape_vals[3] = quarter * om_xi * op_eta;
+    } else if constexpr (N == 6) {
+        const T one = static_cast<T>(1.0);
+        const T two = static_cast<T>(2.0);
+        const T four = static_cast<T>(4.0);
+        const T lam1 = one - xi - eta;
+        shape_vals[0] = lam1 * (two * lam1 - one);
+        shape_vals[1] = xi * (two * xi - one);
+        shape_vals[2] = eta * (two * eta - one);
+        shape_vals[3] = four * lam1 * xi;
+        shape_vals[4] = four * xi * eta;
+        shape_vals[5] = four * eta * lam1;
+    } else if constexpr (N == 8) {
+        const T one = static_cast<T>(1.0);
+        const T half = static_cast<T>(0.5);
+        const T quarter = static_cast<T>(0.25);
+        const T om_x = one - xi;
+        const T op_x = one + xi;
+        const T om_y = one - eta;
+        const T op_y = one + eta;
+        const T om_x2 = one - xi * xi;
+        const T om_y2 = one - eta * eta;
+        shape_vals[0] = -quarter * om_x * om_y * (one + xi + eta);
+        shape_vals[1] = -quarter * op_x * om_y * (one - xi + eta);
+        shape_vals[2] = -quarter * op_x * op_y * (one - xi - eta);
+        shape_vals[3] = -quarter * om_x * op_y * (one + xi - eta);
+        shape_vals[4] = half * om_x2 * om_y;
+        shape_vals[5] = half * op_x * om_y2;
+        shape_vals[6] = half * om_x2 * op_y;
+        shape_vals[7] = half * om_x * om_y2;
+    } else if constexpr (N == 9) {
+        const T one = static_cast<T>(1.0);
+        const T half = static_cast<T>(0.5);
+        const T phi0 = half * xi * (xi - one);
+        const T phi1 = one - xi * xi;
+        const T phi2 = half * xi * (xi + one);
+        const T psi0 = half * eta * (eta - one);
+        const T psi1 = one - eta * eta;
+        const T psi2 = half * eta * (eta + one);
+        shape_vals[0] = phi0 * psi0;
+        shape_vals[1] = phi2 * psi0;
+        shape_vals[2] = phi2 * psi2;
+        shape_vals[3] = phi0 * psi2;
+        shape_vals[4] = phi1 * psi0;
+        shape_vals[5] = phi2 * psi1;
+        shape_vals[6] = phi1 * psi2;
+        shape_vals[7] = phi0 * psi1;
+        shape_vals[8] = phi1 * psi1;
+    }
+}
+
 } // namespace luca_gpu
 
 #endif // RILEY_LUCA_HIP_HPP

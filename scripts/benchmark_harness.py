@@ -39,7 +39,11 @@ def main(name: str | None = None, argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", type=str)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
-        "--experiment", help="Named matrix: hulls, solver, buffers or distortion (benchmark dependent)",
+        "--experiment",
+        help=(
+            "Named matrix: hulls, geomsweep, solver, buffers or "
+            "distortion (benchmark dependent)"
+        ),
     )
     parser.add_argument(
         "--study", action="store_true",
@@ -100,7 +104,12 @@ def main(name: str | None = None, argv: list[str] | None = None) -> int:
                 "--warmup", "0", "--sub-sample", "1",
             ]
     else:
-        command += ["--total-threads", "1", "--image-out-dir", "", "--save-strategy", "memory"]
+        default_threads = "8" if name == "dicrep" else "1"
+        command += [
+            "--total-threads", default_threads,
+            "--image-out-dir", "",
+            "--save-strategy", "memory",
+        ]
         if args.profile == "smoke":
             command += ["--pixels-x", "32", "--pixels-y", "32", "--sub-sample", "1"]
             if name != "dist_psf":

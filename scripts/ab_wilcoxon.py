@@ -152,24 +152,41 @@ def parse_args() -> argparse.Namespace:
         default=["E2E Time [ms]", "Raster Time [ms]", "Geom Time [ms]"],
         help="Metric columns to compare.",
     )
+    parser.add_argument(
+        "--suites",
+        nargs="+",
+        default=None,
+        help="Subdirectory names to compare (default: auto-discover).",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     """Entry point."""
     args = parse_args()
-    compare_suite(
-        "bench1_fullraster",
-        args.dir_a / "gpu_bench1_fullraster",
-        args.dir_b / "gpu_bench1_fullraster",
-        args.metrics,
-    )
-    compare_suite(
-        "bench2_geom",
-        args.dir_a / "gpu_bench2_geom",
-        args.dir_b / "gpu_bench2_geom",
-        args.metrics,
-    )
+    if args.suites:
+        suites = args.suites
+    else:
+        default_order = [
+            "gpu_bench1_fullraster",
+            "gpu_bench2_geom_1e2",
+            "gpu_bench2_geom_1e3",
+            "gpu_bench2_geom_1e4",
+            "gpu_bench2_geom_1e5",
+            "gpu_bench2_geom",
+        ]
+        suites = [
+            name for name in default_order
+            if (args.dir_a / name).is_dir() and (args.dir_b / name).is_dir()
+        ]
+    for sub in suites:
+        title = sub.removeprefix("gpu_")
+        compare_suite(
+            title,
+            args.dir_a / sub,
+            args.dir_b / sub,
+            args.metrics,
+        )
 
 
 if __name__ == "__main__":

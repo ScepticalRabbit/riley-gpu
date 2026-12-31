@@ -10,6 +10,7 @@
 
 BENCHMARKS = (
     "dicuq",
+    "dicrep",
     "fullraster",
     "tiltraster",
     "geom",
@@ -42,6 +43,10 @@ EXPERIMENTS = {
     for name in BENCHMARKS
     if name not in ("multiroot_raster", "multiroot_meshes", "buffer_psf", "dist_psf")
 }
+EXPERIMENTS["geom"]["geomsweep"] = tuple(
+    ("--data-suffix", f"geom_{size}", "--shader-subset", "paper")
+    for size in ("1e2", "1e3", "1e4", "1e5")
+)
 EXPERIMENTS["multiroot_raster"] = {
     "scene_sizes": tuple(
         ("--elements-per-type", str(elements // 4), "--scene", scene)

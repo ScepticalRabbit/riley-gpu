@@ -305,6 +305,12 @@ pub fn build(b: *std.Build) void {
             .source_path = "src/bench_dicuq.zig",
         },
         .{
+            .name = "dicrep",
+            .step_name = "bench-dicrep",
+            .description = "DIC representative GPU benchmark",
+            .source_path = "src/bench_dicrep.zig",
+        },
+        .{
             .name = "tiltraster",
             .step_name = "bench-tiltraster",
             .description = "Tilted raster throughput benchmark",

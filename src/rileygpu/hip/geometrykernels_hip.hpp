@@ -135,6 +135,154 @@ __device__ __forceinline__ bool solve_tri3_hyperb(
     return true;
 }
 
+template <typename T, int N>
+__device__ __forceinline__ void build_poly_coeffs(
+    const T nodal_vals[N],
+    T coeffs_out[N]
+) {
+    if constexpr (N == 4) {
+        const T quarter = static_cast<T>(0.25);
+        coeffs_out[0] = quarter * (
+            nodal_vals[0] + nodal_vals[1] + nodal_vals[2] + nodal_vals[3]
+        );
+        coeffs_out[1] = quarter * (
+            -nodal_vals[0] + nodal_vals[1] + nodal_vals[2] - nodal_vals[3]
+        );
+        coeffs_out[2] = quarter * (
+            -nodal_vals[0] - nodal_vals[1] + nodal_vals[2] + nodal_vals[3]
+        );
+        coeffs_out[3] = quarter * (
+            nodal_vals[0] - nodal_vals[1] + nodal_vals[2] - nodal_vals[3]
+        );
+    } else if constexpr (N == 6) {
+        const T two = static_cast<T>(2.0);
+        const T three = static_cast<T>(3.0);
+        const T four = static_cast<T>(4.0);
+        coeffs_out[0] = nodal_vals[0];
+        coeffs_out[1] = four * nodal_vals[3] - three * nodal_vals[0] - nodal_vals[1];
+        coeffs_out[2] = four * nodal_vals[5] - three * nodal_vals[0] - nodal_vals[2];
+        coeffs_out[3] = two * (nodal_vals[0] + nodal_vals[1]) - four * nodal_vals[3];
+        coeffs_out[4] = four * (
+            nodal_vals[0] - nodal_vals[3] + nodal_vals[4] - nodal_vals[5]
+        );
+        coeffs_out[5] = two * (nodal_vals[0] + nodal_vals[2]) - four * nodal_vals[5];
+    } else if constexpr (N == 8) {
+        const T half = static_cast<T>(0.5);
+        const T quarter = static_cast<T>(0.25);
+        const T sum_c = nodal_vals[0] + nodal_vals[1] + nodal_vals[2] + nodal_vals[3];
+        const T sum_46 = nodal_vals[4] + nodal_vals[6];
+        const T sum_57 = nodal_vals[5] + nodal_vals[7];
+        coeffs_out[0] = half * (sum_46 + sum_57) - quarter * sum_c;
+        coeffs_out[1] = half * (nodal_vals[5] - nodal_vals[7]);
+        coeffs_out[2] = half * (nodal_vals[6] - nodal_vals[4]);
+        coeffs_out[3] = quarter * sum_c - half * sum_46;
+        coeffs_out[4] = quarter * (
+            nodal_vals[0] - nodal_vals[1] + nodal_vals[2] - nodal_vals[3]
+        );
+        coeffs_out[5] = quarter * sum_c - half * sum_57;
+        coeffs_out[6] = quarter * (
+            -nodal_vals[0] - nodal_vals[1] + nodal_vals[2] + nodal_vals[3]
+        ) + half * (nodal_vals[4] - nodal_vals[6]);
+        coeffs_out[7] = quarter * (
+            -nodal_vals[0] + nodal_vals[1] + nodal_vals[2] - nodal_vals[3]
+        ) + half * (nodal_vals[7] - nodal_vals[5]);
+    } else if constexpr (N == 9) {
+        const T half = static_cast<T>(0.5);
+        const T r00 = nodal_vals[4];
+        const T r01 = half * (nodal_vals[1] - nodal_vals[0]);
+        const T r02 = half * (nodal_vals[1] + nodal_vals[0]) - nodal_vals[4];
+        const T r10 = nodal_vals[8];
+        const T r11 = half * (nodal_vals[5] - nodal_vals[7]);
+        const T r12 = half * (nodal_vals[5] + nodal_vals[7]) - nodal_vals[8];
+        const T r20 = nodal_vals[6];
+        const T r21 = half * (nodal_vals[2] - nodal_vals[3]);
+        const T r22 = half * (nodal_vals[2] + nodal_vals[3]) - nodal_vals[6];
+        coeffs_out[0] = r10;
+        coeffs_out[1] = half * (r20 - r00);
+        coeffs_out[2] = half * (r20 + r00) - r10;
+        coeffs_out[3] = r11;
+        coeffs_out[4] = half * (r21 - r01);
+        coeffs_out[5] = half * (r21 + r01) - r11;
+        coeffs_out[6] = r12;
+        coeffs_out[7] = half * (r22 - r02);
+        coeffs_out[8] = half * (r22 + r02) - r12;
+    }
+}
+
+template <typename T, int N>
+__device__ __forceinline__ void eval_poly_val_and_derivs(
+    const T c[N],
+    const T xi,
+    const T eta,
+    T &val_out,
+    T &d_xi_out,
+    T &d_eta_out
+) {
+    if constexpr (N == 4) {
+        d_xi_out = fma(c[3], eta, c[1]);
+        d_eta_out = fma(c[3], xi, c[2]);
+        val_out = fma(xi, d_xi_out, fma(c[2], eta, c[0]));
+    } else if constexpr (N == 6) {
+        const T q_xi = fma(c[3], xi, fma(c[4], eta, c[1]));
+        const T q_eta = fma(c[5], eta, c[2]);
+        val_out = fma(xi, q_xi, fma(eta, q_eta, c[0]));
+        d_xi_out = fma(c[3], xi, q_xi);
+        d_eta_out = fma(c[4], xi, fma(c[5], eta, q_eta));
+    } else if constexpr (N == 8) {
+        const T a1 = fma(c[5], eta, c[2]);
+        const T a0 = fma(eta, a1, c[0]);
+        const T a_d = fma(c[5], eta, a1);
+        const T b1 = fma(c[7], eta, c[4]);
+        const T b0 = fma(eta, b1, c[1]);
+        const T b_d = fma(c[7], eta, b1);
+        const T c0 = fma(c[6], eta, c[3]);
+        const T t_x = fma(xi, c0, b0);
+        val_out = fma(xi, t_x, a0);
+        d_xi_out = fma(xi, c0, t_x);
+        d_eta_out = fma(xi, fma(xi, c[6], b_d), a_d);
+    } else if constexpr (N == 9) {
+        const T a1 = fma(c[2], eta, c[1]);
+        const T a0 = fma(eta, a1, c[0]);
+        const T a_d = fma(c[2], eta, a1);
+        const T b1 = fma(c[5], eta, c[4]);
+        const T b0 = fma(eta, b1, c[3]);
+        const T b_d = fma(c[5], eta, b1);
+        const T c1 = fma(c[8], eta, c[7]);
+        const T c0 = fma(eta, c1, c[6]);
+        const T c_d = fma(c[8], eta, c1);
+        const T t_x = fma(xi, c0, b0);
+        val_out = fma(xi, t_x, a0);
+        d_xi_out = fma(xi, c0, t_x);
+        d_eta_out = fma(xi, fma(xi, c_d, b_d), a_d);
+    }
+}
+
+template <typename T, int N>
+__device__ __forceinline__ T eval_poly_val(
+    const T c[N],
+    const T xi,
+    const T eta
+) {
+    if constexpr (N == 4) {
+        return fma(xi, fma(c[3], eta, c[1]), fma(c[2], eta, c[0]));
+    } else if constexpr (N == 6) {
+        const T q_xi = fma(c[3], xi, fma(c[4], eta, c[1]));
+        const T q_eta = fma(c[5], eta, c[2]);
+        return fma(xi, q_xi, fma(eta, q_eta, c[0]));
+    } else if constexpr (N == 8) {
+        const T a0 = fma(eta, fma(c[5], eta, c[2]), c[0]);
+        const T b0 = fma(eta, fma(c[7], eta, c[4]), c[1]);
+        const T c0 = fma(c[6], eta, c[3]);
+        return fma(xi, fma(xi, c0, b0), a0);
+    } else if constexpr (N == 9) {
+        const T a0 = fma(eta, fma(c[2], eta, c[1]), c[0]);
+        const T b0 = fma(eta, fma(c[5], eta, c[4]), c[3]);
+        const T c0 = fma(eta, fma(c[8], eta, c[7]), c[6]);
+        return fma(xi, fma(xi, c0, b0), a0);
+    }
+    return static_cast<T>(0.0);
+}
+
 template <typename T, int N, int ITER_MAX, bool NEED_NORM_RESID = true>
 __device__ __forceinline__ bool solve_high_ord_newton_seeded(
     const T node_x[N],
@@ -169,6 +317,7 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
     constexpr bool USE_COMPWISE_RESID = (!ROBUST_MODE) && std::is_same<T, double>::value;
     constexpr bool USE_RELAXED_RESID = ROBUST_MODE || std::is_same<T, float>::value;
     constexpr bool LIM_PARA_STEP = ROBUST_MODE || std::is_same<T, float>::value;
+    constexpr bool USE_POLY_HORNER = (N == 4 || N == 6 || N == 8 || N == 9);
 
     T xi = xi_seed;
     T eta = eta_seed;
@@ -194,12 +343,19 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
         term_y[nn] = fma(targ_y, node_w[nn], -node_y[nn]);
     }
 
+    T poly_x[N];
+    T poly_y[N];
+    T poly_w[N];
+    if constexpr (USE_POLY_HORNER) {
+        build_poly_coeffs<T, N>(term_x, poly_x);
+        build_poly_coeffs<T, N>(term_y, poly_y);
+        build_poly_coeffs<T, N>(node_w, poly_w);
+    }
+
     T deriv_xi[N];
     T deriv_eta[N];
 
     for (int ii = 0; ii < ITER_MAX; ++ii) {
-        luca_gpu::eval_shape_func<T, N>(xi, eta, weights_out, deriv_xi, deriv_eta);
-
         T resid_x = static_cast<T>(0.0);
         T resid_y = static_cast<T>(0.0);
         T interp_w = static_cast<T>(0.0);
@@ -208,15 +364,22 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
         T jac_21 = static_cast<T>(0.0);
         T jac_22 = static_cast<T>(0.0);
 
-        #pragma unroll
-        for (int nn = 0; nn < N; ++nn) {
-            resid_x = fma(weights_out[nn], term_x[nn], resid_x);
-            resid_y = fma(weights_out[nn], term_y[nn], resid_y);
-            interp_w = fma(weights_out[nn], node_w[nn], interp_w);
-            jac_11 = fma(deriv_xi[nn], term_x[nn], jac_11);
-            jac_12 = fma(deriv_eta[nn], term_x[nn], jac_12);
-            jac_21 = fma(deriv_xi[nn], term_y[nn], jac_21);
-            jac_22 = fma(deriv_eta[nn], term_y[nn], jac_22);
+        if constexpr (USE_POLY_HORNER) {
+            eval_poly_val_and_derivs<T, N>(poly_x, xi, eta, resid_x, jac_11, jac_12);
+            eval_poly_val_and_derivs<T, N>(poly_y, xi, eta, resid_y, jac_21, jac_22);
+            interp_w = eval_poly_val<T, N>(poly_w, xi, eta);
+        } else {
+            luca_gpu::eval_shape_func<T, N>(xi, eta, weights_out, deriv_xi, deriv_eta);
+            #pragma unroll
+            for (int nn = 0; nn < N; ++nn) {
+                resid_x = fma(weights_out[nn], term_x[nn], resid_x);
+                resid_y = fma(weights_out[nn], term_y[nn], resid_y);
+                interp_w = fma(weights_out[nn], node_w[nn], interp_w);
+                jac_11 = fma(deriv_xi[nn], term_x[nn], jac_11);
+                jac_12 = fma(deriv_eta[nn], term_x[nn], jac_12);
+                jac_21 = fma(deriv_xi[nn], term_y[nn], jac_21);
+                jac_22 = fma(deriv_eta[nn], term_y[nn], jac_22);
+            }
         }
 
         if constexpr (ROBUST_MODE) {
@@ -247,6 +410,9 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
         if (strict_resid) {
             if (!is_in_para_dom<T, N>(xi, eta, eps) || interp_w <= static_cast<T>(0.0)) {
                 return false;
+            }
+            if constexpr (USE_POLY_HORNER) {
+                luca_gpu::eval_shape_vals<T, N>(xi, eta, weights_out);
             }
             inv_z_out = static_cast<T>(1.0) / interp_w;
             xi_out = xi;
@@ -316,6 +482,9 @@ __device__ __forceinline__ bool solve_high_ord_newton_seeded(
                     interp_w <= static_cast<T>(0.0))
                 {
                     return false;
+                }
+                if constexpr (USE_POLY_HORNER) {
+                    luca_gpu::eval_shape_vals<T, N>(xi, eta, weights_out);
                 }
                 inv_z_out = static_cast<T>(1.0) / interp_w;
                 xi_out = xi;
